@@ -853,7 +853,7 @@ app.get("/api/products/:id/image", authenticate, requireAnyModule("products", "i
   if (!id) { res.status(400).json({ error: "Invalid product ID." }); return; }
   try {
     const [rows] = await pool.execute<Array<{ image_data: Buffer; image_mime_type: string } & import("mysql2").RowDataPacket>>(
-      "SELECT image_data, image_mime_type FROM products WHERE id = ? AND is_active = TRUE",
+      "SELECT image_data, image_mime_type FROM products WHERE id = ?",
       [id],
     );
     if (!rows[0]?.image_data || !rows[0].image_mime_type) {

@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity, ArrowDownLeft, ArrowLeftRight, ArrowUpDown, ArrowUpRight, Boxes, CalendarDays, Camera, CameraOff, ChevronDown, CircleDollarSign,
   Command, LayoutDashboard, LogOut, Menu, PackagePlus, Plus, Search, Settings as SettingsIcon, ShieldCheck,
@@ -670,7 +670,6 @@ function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
   const [sort, setSort] = useState("name");
   const [direction, setDirection] = useState<"asc" | "desc">("asc");
   const [includeInactive, setIncludeInactive] = useState(canManage);
-  const [page, setPage] = useState(1);
   const [formError, setFormError] = useState("");
   const [success, setSuccess] = useState("");
   const [lookupMessage, setLookupMessage] = useState("");
@@ -691,6 +690,7 @@ function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState<{ imported: number; inactive: number; failures: string[]; failureCount: number } | null>(null);
   const productVideoRef = useRef<HTMLVideoElement>(null);
+  const productsEndRef = useRef<HTMLDivElement>(null);
   const productCameraControlsRef = useRef<{ stop: () => void } | null>(null);
   const productBarcodeHandledRef = useRef(false);
   const lastLookupBarcodeRef = useRef("");
@@ -1026,19 +1026,30 @@ function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
   };
   useEffect(() => () => productCameraControlsRef.current?.stop(), []);
   const filters = { search, category, stockStatus, sort, direction, includeInactive };
-  const products = useQuery({
-    queryKey: ["products", filters, page],
-    queryFn: async () => (await api.get<{ products: Product[]; pagination: { page: number; pageSize: number; total: number; totalPages: number } }>(
-      "/products", { params: { ...filters, page, pageSize: 20 } },
-    )).data,
+  const products = useInfiniteQuery({
+    queryKey: ["products", filters],
+    initialPageParam: 1,
+    queryFn: async ({ pageParam }) => (await api.get<{
+      products: Product[];
+      pagination: { page: number; pageSize: number; total: number; totalPages: number };
+    }>("/products", { params: { ...filters, page: pageParam, pageSize: 20 } })).data,
+    getNextPageParam: (lastPage) => lastPage.pagination.page < lastPage.pagination.totalPages
+      ? lastPage.pagination.page + 1
+      : undefined,
   });
   const categories = useQuery({
     queryKey: ["product-categories"],
     queryFn: async () => (await api.get<{ categories: string[] }>("/products/categories")).data.categories,
   });
   useEffect(() => {
-    setPage(1);
-  }, [search, category, stockStatus, sort, direction, includeInactive]);
+    const sentinel = productsEndRef.current;
+    if (!sentinel || !products.hasNextPage || products.isFetchNextPageError) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting && !products.isFetchingNextPage) void products.fetchNextPage();
+    }, { rootMargin: "400px" });
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [products.fetchNextPage, products.hasNextPage, products.isFetchNextPageError, products.isFetchingNextPage]);
   useEffect(() => {
     if (!imageFile) { setImagePreview(null); return; }
     const url = URL.createObjectURL(imageFile);
@@ -1083,7 +1094,6 @@ function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
       void query.invalidateQueries({ queryKey: ["product-categories"] });
       void query.invalidateQueries({ queryKey: ["inventory-summary"] });
       void query.invalidateQueries({ queryKey: ["dashboard"] });
-      setPage(1);
     },
     onError: (error) => setFormError(getErrorMessage(error)),
   });
@@ -1128,7 +1138,6 @@ function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
       void query.invalidateQueries({ queryKey: ["inventory-summary"] });
       void query.invalidateQueries({ queryKey: ["reports"] });
       void query.invalidateQueries({ queryKey: ["dashboard"] });
-      setPage(1);
     },
     onError: (error) => setFormError(getErrorMessage(error)),
   });
@@ -1150,7 +1159,6 @@ function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
       void query.invalidateQueries({ queryKey: ["inventory-summary"] });
       void query.invalidateQueries({ queryKey: ["product-categories"] });
       void query.invalidateQueries({ queryKey: ["dashboard"] });
-      setPage(1);
     },
     onError: (error) => setFormError(getErrorMessage(error)),
   });
@@ -1239,7 +1247,6 @@ function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
       void query.invalidateQueries({ queryKey: ["product-categories"] });
       void query.invalidateQueries({ queryKey: ["inventory-summary"] });
       void query.invalidateQueries({ queryKey: ["dashboard"] });
-      setPage(1);
     } catch (error) {
       setFormError(`Import failed: ${getErrorMessage(error)}`);
     } finally {
@@ -1247,8 +1254,8 @@ function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
     }
   };
 
-  const rows = products.data?.products ?? [];
-  const pagination = products.data?.pagination;
+  const rows = products.data?.pages.flatMap((pageData) => pageData.products) ?? [];
+  const pagination = products.data?.pages.at(-1)?.pagination;
   return (
     <section className="page-content products-page">
       <div className="page-heading">
@@ -1322,7 +1329,7 @@ function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
                     : <div className="product-image-empty"><PackagePlus size={30} /><span>Product image preview</span></div>}
                 </div>
                 <div className="product-image-actions">
-                  <label className="small-action file-action"><Upload size={14} /> Change image<input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => {
+                  <label className="small-action file-action"><Upload size={14} /> {imageFile || lookupImageUrl || editingProduct?.hasImage ? "Change image" : "Upload image"}<input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => {
                     const file = event.target.files?.[0];
                     if (!file) return;
                     if (!["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size > 5 * 1024 * 1024) {
@@ -1339,7 +1346,7 @@ function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
                     else { setImageFile(null); setLookupImageUrl(null); }
                   }}><Trash2 size={14} /> {removeImage.isPending ? "Removing…" : "Remove image"}</button>}
                 </div>
-                <small className="product-image-hint">JPEG, PNG or WebP · maximum 5 MB</small>
+                <small className="product-image-hint">JPEG, PNG or WebP · maximum 5 MB · displayed in catalogue</small>
                 {lookupImageUrl && <small className="product-image-hint">Matched image will be saved with this product.</small>}
               </div>
               <div className="product-information-fields">
@@ -1429,7 +1436,7 @@ function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
         {categories.isError && <ErrorBanner message={getErrorMessage(categories.error)} onRetry={() => void categories.refetch()} />}
         {products.isPending ? <LoadingRows /> : rows.length ? <>
           <div className="product-table-wrap"><table className="product-table catalogue-table">
-            <thead><tr><th>PRODUCT</th><th>SKU / BARCODE</th><th>CATEGORY</th><th>SELLING PRICE</th><th>PURCHASE COST</th><th>AVAILABLE</th><th>STATUS</th>{canManage && <th>ACTION</th>}</tr></thead>
+            <thead><tr><th>IMAGE</th><th>PRODUCT</th><th>SKU</th><th>BARCODE</th><th>CATEGORY</th><th>SELLING PRICE</th><th>PURCHASE COST</th><th>AVAILABLE</th><th>STATUS</th>{canManage && <th>ACTION</th>}</tr></thead>
             <tbody>{rows.map((product) => {
               const stock = Number(product.stock);
               const status = !product.isActive
@@ -1437,13 +1444,16 @@ function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
                 : stock <= 0 ? "OUT OF STOCK" : stock <= Number(product.reorderLevel) ? "LOW STOCK" : "IN STOCK";
               const statusClass = !product.isActive ? "status-inactive" : stock <= 0 ? "status-out" : status === "LOW STOCK" ? "status-low" : "";
               return <tr key={product.id}>
-                <td><div className="table-product-name">
+                <td className="product-image-cell">
                   {product.hasImage
-                    ? <img className="product-thumbnail" src={`/api/products/${product.id}/image`} alt="" loading="lazy" />
-                    : <span>{product.name.slice(0, 1).toUpperCase()}</span>}
+                    ? <img className="product-thumbnail" src={`/api/products/${product.id}/image`} alt={`${product.name} product`} loading="lazy" />
+                    : <span className="product-image-placeholder">{product.name.slice(0, 1).toUpperCase()}</span>}
+                </td>
+                <td><div className="table-product-name">
                   <div><strong>{product.name}</strong><small>{[product.brand, product.packageSize || product.unit].filter(Boolean).join(" · ")}</small></div>
                 </div></td>
-                <td className="sku-cell">{product.sku}<small className="secondary-code">{product.barcode || "No barcode"}</small></td>
+                <td className="sku-cell">{product.sku}</td>
+                <td className="barcode-cell">{product.barcode || "—"}</td>
                 <td>{product.category}</td>
                 <td className="price-cell">{money(product.sellingPrice)}</td>
                 <td>{product.purchasePrice ? money(product.purchasePrice) : "—"}</td>
@@ -1456,9 +1466,14 @@ function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
               </tr>;
             })}</tbody>
           </table></div>
-          <div className="catalogue-pagination">
-            <span>Showing {(page - 1) * (pagination?.pageSize ?? 20) + 1}–{Math.min(page * (pagination?.pageSize ?? 20), pagination?.total ?? 0)} of {pagination?.total ?? 0}</span>
-            <div><button className="small-action" disabled={page <= 1} onClick={() => setPage((current) => Math.max(1, current - 1))}>Previous</button><span>Page {page} of {Math.max(pagination?.totalPages ?? 1, 1)}</span><button className="small-action" disabled={page >= (pagination?.totalPages ?? 1)} onClick={() => setPage((current) => current + 1)}>Next</button></div>
+          <div ref={productsEndRef} className="catalogue-load-more" aria-live="polite">
+            {products.isFetchNextPageError
+              ? <button className="small-action" type="button" onClick={() => void products.fetchNextPage()}>Could not load more · retry</button>
+              : products.isFetchingNextPage
+              ? `Loading more products · ${rows.length} of ${pagination?.total ?? rows.length}`
+              : products.hasNextPage
+                ? `Showing ${rows.length} of ${pagination?.total ?? rows.length} · scroll to load more`
+                : `All ${pagination?.total ?? rows.length} products loaded`}
           </div>
         </> : <EmptyState title="No products match these filters" detail="Adjust the search or filters, or register a new product." />}
       </section>}
