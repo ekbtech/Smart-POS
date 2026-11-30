@@ -912,13 +912,19 @@ a { color: inherit; text-decoration: none; }
 .file-action input { position: absolute; width: 1px; height: 1px; overflow: hidden; opacity: 0; }
 .file-action.is-disabled { opacity: .65; cursor: wait; }
 .products-page .product-table-wrap, .inventory-page .product-table-wrap { overflow: auto; border: 1px solid var(--pos-border); border-radius: 8px; }
-.products-page .product-table { min-width: 1220px; border-collapse: separate; border-spacing: 0; }
+.products-page .product-table-wrap { width: 100%; max-width: 100%; -webkit-overflow-scrolling: touch; scroll-behavior: smooth; overscroll-behavior-x: contain; }
+.products-page .product-table { width: 100%; min-width: 100%; table-layout: auto; border-collapse: separate; border-spacing: 0; }
 .products-page .product-table th { position: sticky; top: 0; z-index: 1; height: 40px; padding: 0 11px; border: 0; border-right: 1px solid #dce6dc; border-bottom: 1px solid #cbdaca; background: var(--pos-primary-soft); color: #4f6656; font-size: 9px; letter-spacing: .55px; }
 .products-page .product-table th:last-child, .products-page .product-table td:last-child { border-right: 0; }
 .products-page .product-table td { height: 61px; padding: 7px 11px; border: 0; border-right: 1px solid #edf1ed; border-bottom: 1px solid #edf1ed; color: #46544a; font-size: 11px; white-space: nowrap; }
 .products-page .product-table tbody tr:nth-child(even) { background: #fafbfa; }
 .products-page .product-table tbody tr:hover { background: var(--pos-primary-soft); }
 .products-page .table-product-name { min-width: 175px; gap: 10px; }
+.products-page .product-name-cell .table-product-name > div { min-width: 0; max-width: 220px; }
+.products-page .product-name-cell .table-product-name strong,
+.products-page .product-name-cell .table-product-name small { display: block; white-space: normal; overflow-wrap: anywhere; }
+.products-page .product-name-cell .table-product-name small { max-width: 220px; }
+.products-page .product-table .category-cell { white-space: normal; overflow-wrap: anywhere; }
 .products-page .product-image-cell { width: 64px; text-align: center; }
 .products-page .product-image-cell .product-thumbnail { display: block; margin: auto; }
 .product-image-placeholder { width: 36px; height: 36px; display: inline-grid; place-items: center; border: 1px solid var(--pos-border); border-radius: 7px; background: var(--pos-primary-soft); color: var(--pos-primary); font-size: 14px; font-weight: 600; }

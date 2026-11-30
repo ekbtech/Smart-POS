@@ -1449,12 +1449,12 @@ function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
                     ? <img className="product-thumbnail" src={`/api/products/${product.id}/image`} alt={`${product.name} product`} loading="lazy" />
                     : <span className="product-image-placeholder">{product.name.slice(0, 1).toUpperCase()}</span>}
                 </td>
-                <td><div className="table-product-name">
+                <td className="product-name-cell"><div className="table-product-name">
                   <div><strong>{product.name}</strong><small>{[product.brand, product.packageSize || product.unit].filter(Boolean).join(" · ")}</small></div>
                 </div></td>
                 <td className="sku-cell">{product.sku}</td>
                 <td className="barcode-cell">{product.barcode || "—"}</td>
-                <td>{product.category}</td>
+                <td className="category-cell">{product.category}</td>
                 <td className="price-cell">{money(product.sellingPrice)}</td>
                 <td>{product.purchasePrice ? money(product.purchasePrice) : "—"}</td>
                 <td className="stock-cell">{Number(product.stock).toLocaleString("en-KE", { maximumFractionDigits: 3 })}</td>
