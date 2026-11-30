@@ -6,6 +6,7 @@ import { HttpError } from "./errors.js";
 const decimal = (maxIntegerDigits: number, maxFractionDigits: number) =>
   new RegExp(`^\\d{1,${maxIntegerDigits}}(\\.\\d{1,${maxFractionDigits}})?$`);
 const productMoney = z.string().regex(decimal(10, 2)).refine((value) => Number(value) > 0, "Price must be greater than zero.");
+const productUnit = z.enum(["piece", "pack", "packet", "carton", "kg", "g", "litre", "ml", "block", "book", "box", "ream", "roll", "set"]);
 const productQuantity = z.string().regex(decimal(9, 3)).refine((value) => Number(value) >= 0, "Quantity cannot be negative.");
 
 export const productSchema = z.object({
@@ -16,7 +17,7 @@ export const productSchema = z.object({
   packageSize: z.string().trim().max(80).optional().transform((value) => value || null),
   description: z.string().trim().max(2000).optional().transform((value) => value || null),
   category: z.string().trim().min(2).max(100),
-  unit: z.enum(["piece", "packet", "carton", "kg", "g", "litre", "ml"]),
+  unit: productUnit,
   sellingPrice: productMoney,
   purchasePrice: z.union([z.string().regex(decimal(10, 2)), z.literal("")]).optional(),
   taxRate: z.string().regex(decimal(3, 2)).refine((value) => Number(value) <= 100, "Tax rate must be between 0 and 100."),
@@ -26,6 +27,12 @@ export const productSchema = z.object({
 
 export type NewProduct = z.infer<typeof productSchema>;
 
+export const inactiveProductImportSchema = productSchema.extend({
+  unit: productUnit,
+  sellingPrice: z.literal("0"),
+  isActive: z.literal(false),
+}).strict();
+
 export const updateProductSchema = z.object({
   sku: z.string().trim().min(1).max(64).regex(/^[A-Za-z0-9._-]+$/).optional(),
   barcode: z.union([z.string().trim().max(64), z.null()]).optional(),
@@ -34,7 +41,7 @@ export const updateProductSchema = z.object({
   packageSize: z.union([z.string().trim().max(80), z.null()]).optional(),
   description: z.union([z.string().trim().max(2000), z.null()]).optional(),
   category: z.string().trim().min(2).max(100).optional(),
-  unit: z.enum(["piece", "packet", "carton", "kg", "g", "litre", "ml"]).optional(),
+  unit: productUnit.optional(),
   sellingPrice: productMoney.optional(),
   purchasePrice: z.union([z.string().regex(decimal(10, 2)), z.null()]).optional(),
   taxRate: z.string().regex(decimal(3, 2)).refine((value) => Number(value) <= 100).optional(),
@@ -43,7 +50,7 @@ export const updateProductSchema = z.object({
   priceChangeReason: z.string().trim().min(2).max(500).optional(),
 }).strict().refine((value) => Object.keys(value).length > 0, "Provide at least one product field to update.");
 
-export async function registerProduct(input: NewProduct, user: AuthUser) {
+export async function registerProduct(input: NewProduct, user: AuthUser, isActive = true) {
   try {
     return await withTransaction(async (connection) => {
       await connection.execute("INSERT IGNORE INTO categories (name) VALUES (?)", [input.category]);
@@ -54,11 +61,11 @@ export async function registerProduct(input: NewProduct, user: AuthUser) {
       if (!categoryRows[0]) throw new Error("The requested product category could not be created.");
       const [result] = await connection.execute(
         `INSERT INTO products
-         (category_id, sku, barcode, name, brand, package_size, description, unit, selling_price, purchase_price, tax_rate, reorder_level)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (category_id, sku, barcode, name, brand, package_size, description, unit, selling_price, purchase_price, tax_rate, reorder_level, is_active)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           categoryRows[0].id, input.sku, input.barcode, input.name, input.brand, input.packageSize, input.description, input.unit,
-          input.sellingPrice, input.purchasePrice || null, input.taxRate, input.reorderLevel,
+          input.sellingPrice, input.purchasePrice || null, input.taxRate, input.reorderLevel, isActive,
         ],
       );
       const productId = (result as { insertId: number }).insertId;
@@ -88,7 +95,7 @@ export async function registerProduct(input: NewProduct, user: AuthUser) {
         "INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details) VALUES (?, 'product.created', 'product', ?, ?)",
         [user.id, String(productId), JSON.stringify({ sku: input.sku, name: input.name, openingStock: input.openingStock })],
       );
-      return { id: productId, sku: input.sku, name: input.name, openingStock: input.openingStock };
+      return { id: productId, sku: input.sku, name: input.name, openingStock: input.openingStock, isActive };
     });
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && error.code === "ER_DUP_ENTRY") {
@@ -108,6 +115,10 @@ export async function updateProduct(id: number, input: z.infer<typeof updateProd
         [id],
       );
       if (!products[0]) throw new HttpError(404, "Product not found.");
+      const nextSellingPrice = input.sellingPrice ?? products[0].selling_price;
+      if (input.isActive === true && Number(nextSellingPrice) <= 0) {
+        throw new HttpError(409, "Set a positive selling price before activating this product.");
+      }
       if (input.isActive === false && products[0].is_active) {
         const [inventory] = await connection.execute<Array<{ on_hand: string; reserved: string } & import("mysql2").RowDataPacket>>(
           "SELECT COALESCE(on_hand, 0) AS on_hand, COALESCE(reserved, 0) AS reserved FROM inventory WHERE product_id = ? FOR UPDATE",

@@ -25,7 +25,9 @@ import {
   resetStaffPassword, resetStaffPasswordSchema,
   setStaffStatus, staffStatusSchema, updateRolePermissions, updateStaff, updateStaffSchema,
 } from "./staff.js";
-import { productSchema, registerProduct, updateProduct, updateProductSchema } from "./products.js";
+import {
+  inactiveProductImportSchema, productSchema, registerProduct, updateProduct, updateProductSchema,
+} from "./products.js";
 import {
   fetchProductImage, lookupRegistrationBarcode, productBarcodeLookupSchema, productImageImportSchema,
 } from "./product-lookup.js";
@@ -718,14 +720,21 @@ app.get("/api/products", authenticate, requireAnyModule("products", "pos"), asyn
     const sort = typeof req.query.sort === "string" ? req.query.sort : "name";
     const direction = typeof req.query.direction === "string" ? req.query.direction : "asc";
     const stockStatus = typeof req.query.stockStatus === "string" ? req.query.stockStatus : "";
+    const includeInactive = req.query.includeInactive === "true";
+    const canManageProducts = req.user!.roles.some((role) => ["admin", "manager", "inventory_manager"].includes(role));
     if (!page || !pageSize || !["name", "price", "stock"].includes(sort)
       || !["asc", "desc"].includes(direction)
-      || !["", "in_stock", "low_stock", "out_of_stock"].includes(stockStatus)) {
+      || !["", "in_stock", "low_stock", "out_of_stock"].includes(stockStatus)
+      || (req.query.includeInactive !== undefined && !["true", "false"].includes(String(req.query.includeInactive)))) {
       res.status(400).json({ error: "Invalid product list filters." });
       return;
     }
+    if (includeInactive && !canManageProducts) {
+      res.status(403).json({ error: "Only product managers can view inactive products." });
+      return;
+    }
     const baseSql = `SELECT p.id, p.sku, p.name, p.brand, p.package_size, p.description, COALESCE(c.name, 'Uncategorised') AS category_name,
-              p.unit, p.selling_price, p.purchase_price, p.tax_rate, p.reorder_level,
+              p.unit, p.selling_price, p.purchase_price, p.tax_rate, p.reorder_level, p.is_active,
               GREATEST(COALESCE(i.on_hand - i.reserved, 0) - COALESCE(expired.quantity, 0), 0) AS stock,
               p.barcode, (p.image_mime_type IS NOT NULL) AS has_image
        FROM products p LEFT JOIN categories c ON c.id = p.category_id
@@ -736,7 +745,7 @@ app.get("/api/products", authenticate, requireAnyModule("products", "pos"), asyn
          WHERE branch_id = ? AND expiry_date < CURDATE() AND quantity_remaining > 0
          GROUP BY product_id
        ) expired ON expired.product_id = p.id
-       WHERE p.is_active = TRUE`;
+       WHERE (? = TRUE OR p.is_active = TRUE)`;
     const filters = [
       "(? = '' OR catalogue.name LIKE CONCAT('%', ?, '%') OR catalogue.sku LIKE CONCAT('%', ?, '%') OR catalogue.barcode LIKE CONCAT('%', ?, '%'))",
       "(? = '' OR catalogue.category_name = ?)",
@@ -746,7 +755,7 @@ app.get("/api/products", authenticate, requireAnyModule("products", "pos"), asyn
     if (stockStatus === "low_stock") filters.push("catalogue.stock > 0 AND catalogue.stock <= catalogue.reorder_level");
     if (stockStatus === "out_of_stock") filters.push("catalogue.stock <= 0");
     const where = filters.join(" AND ");
-    const baseValues = [req.user!.branchId, req.user!.branchId];
+    const baseValues = [req.user!.branchId, req.user!.branchId, includeInactive];
     const [countRows] = await pool.execute<Array<{ total: number } & import("mysql2").RowDataPacket>>(
       `SELECT COUNT(*) AS total FROM (${baseSql}) catalogue WHERE ${where}`,
       [...baseValues, ...filterValues],
@@ -755,7 +764,7 @@ app.get("/api/products", authenticate, requireAnyModule("products", "pos"), asyn
       : sort === "stock" ? "catalogue.stock" : "catalogue.name";
     const products = await query<Array<{
       id: number; sku: string; name: string; brand: string | null; package_size: string | null; description: string | null;
-      category_name: string | null; unit: string; tax_rate: string; reorder_level: string;
+      category_name: string | null; unit: string; tax_rate: string; reorder_level: string; is_active: number;
       selling_price: string; purchase_price: string | null; stock: string; barcode: string | null; has_image: number;
     } & import("mysql2").RowDataPacket>>(
       `SELECT * FROM (${baseSql}) catalogue
@@ -778,6 +787,7 @@ app.get("/api/products", authenticate, requireAnyModule("products", "pos"), asyn
         purchasePrice: req.user!.modules?.includes("products") ? product.purchase_price : null,
         taxRate: product.tax_rate,
         reorderLevel: product.reorder_level,
+        isActive: Boolean(product.is_active),
         stock: String(product.stock),
         barcode: product.barcode,
         hasImage: Boolean(product.has_image),
@@ -860,8 +870,14 @@ app.get("/api/products/:id/image", authenticate, requireAnyModule("products", "i
 
 app.post("/api/products", authenticate, requireModule("products"), requireRoles("admin", "manager", "inventory_manager"), (req, res, next) => {
   try {
-    const input = productSchema.parse(req.body);
-    void registerProduct(input, req.user!).then(
+    const inactiveProduct = inactiveProductImportSchema.safeParse(req.body);
+    const registration = inactiveProduct.success
+      ? (() => {
+        const { isActive, ...input } = inactiveProduct.data;
+        return registerProduct(input, req.user!, isActive);
+      })()
+      : registerProduct(productSchema.parse(req.body), req.user!);
+    void registration.then(
       (product) => res.status(201).json({ product }),
       next,
     );

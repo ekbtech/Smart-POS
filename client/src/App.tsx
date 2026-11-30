@@ -128,7 +128,7 @@ function canAccessSettings(user: User): boolean {
 
 function getLandingPath(user: User): string {
   const routeMap: Record<string, string> = {
-    dashboard: "/", pos: "/pos", sales: "/sales", products: "/products",
+    dashboard: "/", pos: "/pos", sales: "/sales", products: "/products/add",
     inventory: "/inventory", purchases: "/purchases",
     suppliers: "/business-partners/suppliers", customers: "/business-partners/customers",
     expenses: "/expenses", shifts: "/shifts",
@@ -188,17 +188,17 @@ function WorkspaceNavigation({
           : user.modules?.includes(item.module))
         && (item.module !== "cashier_monitoring" || user.roles.some((role) => ["admin", "manager"].includes(role)))
         && (item.module !== "sales" || hasTransactionHistoryAccess(user)) ? (
-        <NavLink
-          key={item.module}
-          to={item.route}
-          end={item.route === "/"}
-          onClick={onNavigate}
-          aria-label={item.label}
-          title={item.label}
-          className={({ isActive }) => `${linkClassName}${isActive ? " active" : ""}`}
-        >
-          {item.icon}<span>{item.label}</span>{showShortcuts && item.module === "pos" && <span className="nav-shortcut">F2</span>}
-        </NavLink>
+            <NavLink
+              key={item.module}
+              to={item.route}
+              end={item.route === "/"}
+              onClick={onNavigate}
+              aria-label={item.label}
+              title={item.label}
+              className={({ isActive }) => `${linkClassName}${isActive ? " active" : ""}`}
+            >
+              {item.icon}<span>{item.label}</span>{showShortcuts && item.module === "pos" && <span className="nav-shortcut">F2</span>}
+            </NavLink>
       ) : null)}
     </nav>
   );
@@ -242,7 +242,13 @@ function AuthenticatedApp() {
       <Route element={<AppShell user={me.data} />}>
         <Route index element={<LandingRoute user={me.data} />} />
         <Route path="/pos" element={<PermissionRoute module="pos" user={me.data}><PosEntryPage user={me.data} /></PermissionRoute>} />
-        <Route path="/products" element={<PermissionRoute module="products" user={me.data}><ProductsPage user={me.data} /></PermissionRoute>} />
+        <Route path="/products" element={<PermissionRoute module="products" user={me.data}><ProductsLayout user={me.data} /></PermissionRoute>}>
+          <Route index element={<Navigate to={canManageProducts(me.data) ? "/products/add" : "/products/list"} replace />} />
+          <Route path="add" element={canManageProducts(me.data)
+            ? <ProductsPage user={me.data} mode="add" />
+            : <AccessDeniedPage />} />
+          <Route path="list" element={<ProductsPage user={me.data} mode="list" />} />
+        </Route>
         <Route path="/inventory" element={<PermissionRoute module="inventory" user={me.data}><InventoryPage user={me.data} /></PermissionRoute>} />
         <Route path="/purchases" element={<PermissionRoute module="purchases" user={me.data}><PurchasesPage user={me.data} /></PermissionRoute>} />
         <Route path="/business-partners" element={<BusinessPartnersLayout user={me.data} />}>
@@ -307,6 +313,24 @@ function SettingsLayout({ user }: { user: User }) {
 function SettingsLanding({ user }: { user: User }) {
   const firstSection = settingsSections.find(({ module }) => canAccessSettingsSection(user, module));
   return <Navigate to={firstSection?.path ?? "/access-denied"} replace />;
+}
+
+function ProductsLayout({ user }: { user: User }) {
+  return (
+    <div className="products-workspace">
+      <nav className="staff-tabs products-tabs" aria-label="Products sections">
+        {canManageProducts(user) && (
+          <NavLink to="/products/add" end>Add Products</NavLink>
+        )}
+        <NavLink to="/products/list" end>Product List</NavLink>
+      </nav>
+      <Outlet />
+    </div>
+  );
+}
+
+function canManageProducts(user: User): boolean {
+  return user.roles.some((role) => ["admin", "manager", "inventory_manager"].includes(role));
 }
 
 function BusinessPartnersLayout({ user }: { user: User }) {
@@ -543,7 +567,7 @@ function DashboardPage({ user }: { user: User }) {
           </div>
           <div className="admin-quick-actions" aria-label="Quick actions">
             {user.modules?.includes("pos") && <Link to="/pos"><ShoppingCart size={16} /><span>Open POS</span></Link>}
-            {user.modules?.includes("products") && <Link to="/products"><PackagePlus size={16} /><span>Add product</span></Link>}
+            {user.modules?.includes("products") && <Link to="/products/add"><PackagePlus size={16} /><span>Add product</span></Link>}
             {user.modules?.includes("inventory") && <Link to="/inventory"><Boxes size={16} /><span>Stock view</span></Link>}
             {user.modules?.includes("reports") && <Link to="/reports"><TrendingUp size={16} /><span>Reports</span></Link>}
           </div>
@@ -635,20 +659,25 @@ function downloadCsv(filename: string, rows: Array<Array<string | number | null>
   window.setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
-function ProductsPage({ user }: { user: User }) {
+function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
   const query = useQueryClient();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const canManage = user.roles.some((role) => ["admin", "manager", "inventory_manager"].includes(role));
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("");
   const [stockStatus, setStockStatus] = useState("");
   const [sort, setSort] = useState("name");
   const [direction, setDirection] = useState<"asc" | "desc">("asc");
+  const [includeInactive, setIncludeInactive] = useState(canManage);
   const [page, setPage] = useState(1);
   const [formError, setFormError] = useState("");
   const [success, setSuccess] = useState("");
   const [lookupMessage, setLookupMessage] = useState("");
   const [lookupNeedsRetry, setLookupNeedsRetry] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
-  const [productFormOpen, setProductFormOpen] = useState(true);
+  const [activateOnSave, setActivateOnSave] = useState(false);
+  const [productFormOpen, setProductFormOpen] = useState(mode === "add");
   const [imageFile, setImageFile] = useState<File | null>(null);
   const [imagePreview, setImagePreview] = useState<string | null>(null);
   const [lookupImageUrl, setLookupImageUrl] = useState<string | null>(null);
@@ -660,7 +689,7 @@ function ProductsPage({ user }: { user: User }) {
   const [registrationPairing, setRegistrationPairing] = useState<{ id: string; qr: string; expiresAt: string } | null>(null);
   const [registrationScannerError, setRegistrationScannerError] = useState("");
   const [importing, setImporting] = useState(false);
-  const [importResult, setImportResult] = useState<{ imported: number; failures: string[]; failureCount: number } | null>(null);
+  const [importResult, setImportResult] = useState<{ imported: number; inactive: number; failures: string[]; failureCount: number } | null>(null);
   const productVideoRef = useRef<HTMLVideoElement>(null);
   const productCameraControlsRef = useRef<{ stop: () => void } | null>(null);
   const productBarcodeHandledRef = useRef(false);
@@ -670,7 +699,6 @@ function ProductsPage({ user }: { user: User }) {
   const processedRegistrationScansRef = useRef(new Set<string>());
   const registrationScanProcessingRef = useRef(false);
   const autoLookupValuesRef = useRef<Partial<Record<"name" | "brand" | "category" | "packageSize" | "description" | "unit", string>>>({});
-  const canManage = user.roles.some((role) => ["admin", "manager", "inventory_manager"].includes(role));
   const schema = z.object({
     sku: z.string().trim().min(1).max(64).regex(/^[A-Za-z0-9._-]+$/, "Use letters, numbers, dots, dashes, or underscores."),
     barcode: z.string().trim().max(64).optional(),
@@ -679,12 +707,15 @@ function ProductsPage({ user }: { user: User }) {
     packageSize: z.string().trim().min(1, "Packaging size is required.").max(80),
     description: z.string().trim().max(2000).optional(),
     category: z.string().trim().min(2).max(100),
-    unit: z.enum(["piece", "packet", "carton", "kg", "g", "litre", "ml"]),
+    unit: z.enum(["piece", "pack", "packet", "carton", "kg", "g", "litre", "ml", "block", "book", "box", "ream", "roll", "set"]),
     sellingPrice: z.string().regex(/^\d{1,10}(\.\d{1,2})?$/).refine((value) => Number(value) > 0),
     purchasePrice: z.string().regex(/^\d{1,10}(\.\d{1,2})?$/).optional().or(z.literal("")),
     taxRate: z.string().regex(/^\d{1,3}(\.\d{1,2})?$/).refine((value) => Number(value) <= 100),
     reorderLevel: z.string().regex(/^\d{1,9}(\.\d{1,3})?$/),
     openingStock: z.string().regex(/^\d{1,9}(\.\d{1,3})?$/),
+  });
+  const importSchema = schema.extend({
+    sellingPrice: z.string().regex(/^\d{1,10}(\.\d{1,2})?$/).refine((value) => Number(value) >= 0),
   });
   type ProductForm = z.infer<typeof schema>;
   const emptyForm: ProductForm = {
@@ -692,6 +723,43 @@ function ProductsPage({ user }: { user: User }) {
     sellingPrice: "", purchasePrice: "", taxRate: "0", reorderLevel: "0", openingStock: "0",
   };
   const form = useForm<ProductForm>({ resolver: zodResolver(schema), defaultValues: emptyForm });
+  useEffect(() => {
+    setProductFormOpen(mode === "add");
+    setEditingProduct(null);
+    setActivateOnSave(false);
+    setImageFile(null);
+    setLookupImageUrl(null);
+    setLookupMessage("");
+    setFormError("");
+    form.reset(emptyForm);
+
+    if (mode === "add") {
+      const stateProduct = (location.state as { product?: Product } | null)?.product;
+      if (stateProduct) {
+        setEditingProduct(stateProduct);
+        setActivateOnSave(false);
+        setImageFile(null);
+        setLookupImageUrl(null);
+        setLookupMessage("");
+        setFormError("");
+        form.reset({
+          sku: stateProduct.sku,
+          barcode: stateProduct.barcode ?? "",
+          name: stateProduct.name,
+          brand: stateProduct.brand ?? "",
+          packageSize: stateProduct.packageSize ?? "",
+          description: stateProduct.description ?? "",
+          category: stateProduct.category,
+          unit: stateProduct.unit as ProductForm["unit"],
+          sellingPrice: stateProduct.sellingPrice,
+          purchasePrice: stateProduct.purchasePrice ?? "",
+          taxRate: stateProduct.taxRate,
+          reorderLevel: stateProduct.reorderLevel,
+          openingStock: "0",
+        });
+      }
+    }
+  }, [mode, location.key]);
   const barcodeInputValue = form.watch("barcode") ?? "";
   const barcodeLookup = useMutation({
     mutationFn: async (barcode: string) => (await api.post<ProductLookupResponse>("/products/lookup/barcode", { barcode })).data,
@@ -957,7 +1025,7 @@ function ProductsPage({ user }: { user: User }) {
     }
   };
   useEffect(() => () => productCameraControlsRef.current?.stop(), []);
-  const filters = { search, category, stockStatus, sort, direction };
+  const filters = { search, category, stockStatus, sort, direction, includeInactive };
   const products = useQuery({
     queryKey: ["products", filters, page],
     queryFn: async () => (await api.get<{ products: Product[]; pagination: { page: number; pageSize: number; total: number; totalPages: number } }>(
@@ -970,7 +1038,7 @@ function ProductsPage({ user }: { user: User }) {
   });
   useEffect(() => {
     setPage(1);
-  }, [search, category, stockStatus, sort, direction]);
+  }, [search, category, stockStatus, sort, direction, includeInactive]);
   useEffect(() => {
     if (!imageFile) { setImagePreview(null); return; }
     const url = URL.createObjectURL(imageFile);
@@ -1026,6 +1094,7 @@ function ProductsPage({ user }: { user: User }) {
         brand: values.brand || null, packageSize: values.packageSize || null, description: values.description || null, category: values.category,
         unit: values.unit, sellingPrice: values.sellingPrice, purchasePrice: values.purchasePrice || null,
         taxRate: values.taxRate, reorderLevel: values.reorderLevel,
+        isActive: editingProduct!.isActive || activateOnSave,
       });
       let imageError: string | null = null;
       if (imageFile) {
@@ -1045,6 +1114,7 @@ function ProductsPage({ user }: { user: User }) {
     },
     onSuccess: (imageError) => {
       setEditingProduct(null);
+      setActivateOnSave(false);
       setImageFile(null);
       setLookupImageUrl(null);
       autoLookupValuesRef.current = {};
@@ -1057,6 +1127,7 @@ function ProductsPage({ user }: { user: User }) {
       void query.invalidateQueries({ queryKey: ["product-categories"] });
       void query.invalidateQueries({ queryKey: ["inventory-summary"] });
       void query.invalidateQueries({ queryKey: ["reports"] });
+      void query.invalidateQueries({ queryKey: ["dashboard"] });
       setPage(1);
     },
     onError: (error) => setFormError(getErrorMessage(error)),
@@ -1131,17 +1202,21 @@ function ProductsPage({ user }: { user: User }) {
       const missing = requiredFields.filter((field) => columnIndexes[field] === -1);
       if (missing.length) throw new Error(`Missing required CSV columns: ${missing.join(", ")}.`);
       let imported = 0;
+      let inactive = 0;
       const failures: string[] = [];
       for (const [index, row] of dataRows.entries()) {
         const value = (field: string, fallback = "") => {
           const columnIndex = columnIndexes[field];
           return columnIndex >= 0 ? row[columnIndex]?.trim() ?? fallback : fallback;
         };
-        const parsed = schema.safeParse({
+        const sellingPrice = value("sellingPrice") || "0";
+        const unpriced = Number(sellingPrice) === 0;
+        const parsed = importSchema.safeParse({
           sku: value("sku"), barcode: value("barcode"), name: value("name"),
           brand: value("brand"), packageSize: value("packageSize"), category: value("category"),
           description: value("description"),
-          unit: value("unit"), sellingPrice: value("sellingPrice"), purchasePrice: value("purchasePrice"),
+          unit: value("unit").trim().toLowerCase(),
+          sellingPrice, purchasePrice: value("purchasePrice"),
           taxRate: value("taxRate", "0") || "0", reorderLevel: value("reorderLevel", "0") || "0",
           openingStock: value("openingStock", "0") || "0",
         });
@@ -1150,13 +1225,16 @@ function ProductsPage({ user }: { user: User }) {
           continue;
         }
         try {
-          await api.post("/products", { ...parsed.data, barcode: parsed.data.barcode || undefined });
+          const product = { ...parsed.data, barcode: parsed.data.barcode || undefined };
+          await api.post("/products", unpriced ? { ...product, isActive: false } : product);
           imported += 1;
+          if (unpriced) inactive += 1;
         } catch (error) {
           failures.push(`Row ${index + 2}: ${getErrorMessage(error)}`);
         }
       }
-      setImportResult({ imported, failures: failures.slice(0, 8), failureCount: failures.length });
+      setImportResult({ imported, inactive, failures: failures.slice(0, 8), failureCount: failures.length });
+      if (inactive > 0) setIncludeInactive(true);
       void query.invalidateQueries({ queryKey: ["products"] });
       void query.invalidateQueries({ queryKey: ["product-categories"] });
       void query.invalidateQueries({ queryKey: ["inventory-summary"] });
@@ -1174,15 +1252,15 @@ function ProductsPage({ user }: { user: User }) {
   return (
     <section className="page-content products-page">
       <div className="page-heading">
-        <div><div className="eyebrow"><span className="eyebrow-dot" /> PRODUCT MANAGEMENT</div><h1>{editingProduct ? "Edit product" : productFormOpen ? "Add a product" : "Product catalogue"}<span className="heading-period">.</span></h1><p>{productFormOpen ? "Scan a barcode to identify products, then review details and stock before saving." : "Manage your products, prices and branch stock levels."}</p></div>
+        <div><div className="eyebrow"><span className="eyebrow-dot" /> PRODUCT MANAGEMENT</div><h1>{editingProduct ? "Edit product" : mode === "add" ? "Add a product" : "Product catalogue"}<span className="heading-period">.</span></h1><p>{mode === "add" ? "Scan a barcode to identify products, then review details and stock before saving." : "Manage your products, prices and branch stock levels."}</p></div>
         <div className="products-heading-actions">
-          {canManage && !productFormOpen && <button className="button button-dark product-add-button" type="button" onClick={() => { setProductFormOpen(true); setEditingProduct(null); form.reset(emptyForm); }}><Plus size={16} /> Add Product</button>}
+          {canManage && mode === "list" && <button className="button button-dark product-add-button" type="button" onClick={() => navigate("/products/add")}><Plus size={16} /> Add Product</button>}
           <div className="product-total"><PackagePlus size={17} /> {pagination?.total ?? "—"} PRODUCTS</div>
         </div>
       </div>
       {success && <div role="status" className="success-banner">{success}<button onClick={() => setSuccess("")} aria-label="Dismiss"><X size={15} /></button></div>}
       {formError && <ErrorBanner message={formError} onRetry={() => setFormError("")} />}
-      {canManage && productFormOpen && <section className="panel create-product-panel">
+      {mode === "add" && canManage && productFormOpen && <section className="panel create-product-panel">
         <div className="create-heading"><div className="create-icon"><PackagePlus size={17} /></div><div><div className="eyebrow">PRODUCT REGISTRATION</div><h2>{editingProduct ? "Product information" : "New inventory item"}</h2></div></div>
         <p className="create-description">{editingProduct ? "Update product details while preserving its existing inventory history." : "Identify the product, confirm its details and set the opening stock for this branch."}</p>
         <form className="product-form" onSubmit={form.handleSubmit((values) => { setFormError(""); setSuccess(""); editingProduct ? update.mutate(values) : create.mutate(values); })}>
@@ -1270,7 +1348,7 @@ function ProductsPage({ user }: { user: User }) {
                 <label>Packaging size <span className="required-mark">*</span><input placeholder="e.g. 500 g or 1 L" {...form.register("packageSize")} />{form.formState.errors.packageSize && <small className="product-validation-message">{form.formState.errors.packageSize.message}</small>}</label>
                 <label>SKU / product code <span className="required-mark">*</span><input placeholder="e.g. DAIR-012" {...form.register("sku")} />{form.formState.errors.sku && <small className="product-validation-message">Enter a valid product code.</small>}</label>
                 <label>Category<input placeholder="e.g. Dairy" list="product-category-options" {...form.register("category")} /><datalist id="product-category-options">{categories.data?.map((item) => <option value={item} key={item} />)}</datalist>{form.formState.errors.category && <small className="product-validation-message">Enter a product category.</small>}</label>
-                <label>Unit of measurement<select {...form.register("unit")}><option value="piece">Piece</option><option value="packet">Packet</option><option value="carton">Carton</option><option value="kg">Kilogram</option><option value="g">Gram</option><option value="litre">Litre</option><option value="ml">Millilitre</option></select></label>
+                <label>Unit of measurement<select {...form.register("unit")}><option value="piece">Piece</option><option value="pack">Pack</option><option value="packet">Packet</option><option value="carton">Carton</option><option value="kg">Kilogram</option><option value="g">Gram</option><option value="litre">Litre</option><option value="ml">Millilitre</option><option value="block">Block</option><option value="book">Book</option><option value="box">Box</option><option value="ream">Ream</option><option value="roll">Roll</option><option value="set">Set</option></select></label>
                 <label className="product-description-field">Product description<textarea rows={3} placeholder="Optional product description" {...form.register("description")} />{form.formState.errors.description && <small className="product-validation-message">Description must be 2,000 characters or fewer.</small>}</label>
               </div>
             </div>
@@ -1285,6 +1363,10 @@ function ProductsPage({ user }: { user: User }) {
               <label>Minimum stock level<input inputMode="decimal" placeholder="0" {...form.register("reorderLevel")} />{form.formState.errors.reorderLevel && <small className="product-validation-message">Enter a valid minimum quantity.</small>}</label>
               <label>Tax rate (%)<input inputMode="decimal" placeholder="0" {...form.register("taxRate")} />{form.formState.errors.taxRate && <small className="product-validation-message">Use a rate from 0 to 100.</small>}</label>
             </div>
+            {editingProduct && !editingProduct.isActive && <label className="product-activate-option">
+              <input type="checkbox" checked={activateOnSave} onChange={(event) => setActivateOnSave(event.target.checked)} />
+              Activate after saving. Enter a positive selling price before activating.
+            </label>}
           </section>
 
           <div className="product-form-actions">
@@ -1300,6 +1382,7 @@ function ProductsPage({ user }: { user: User }) {
                     reorderLevel: editingProduct.reorderLevel, openingStock: "0",
                   });
                 } else form.reset(emptyForm);
+                setActivateOnSave(false);
                 setImageFile(null);
                 setLookupImageUrl(null);
                 autoLookupValuesRef.current = {};
@@ -1309,24 +1392,14 @@ function ProductsPage({ user }: { user: User }) {
                 setFormError("");
               }}><RotateCcw size={14} /> Reset</button>
               <button type="button" className="small-action" onClick={() => {
-                setEditingProduct(null);
-                setProductFormOpen(false);
-                form.reset(emptyForm);
-                setImageFile(null);
-                setLookupImageUrl(null);
-                autoLookupValuesRef.current = {};
-                lastLookupBarcodeRef.current = "";
-                lastLookupResultRef.current = null;
-                setLookupMessage("");
-                setFormError("");
-                document.getElementById("product-catalogue")?.scrollIntoView({ behavior: "smooth", block: "start" });
+                navigate("/products/list");
               }}>Cancel</button>
               <button className="button button-dark create-product-button" disabled={create.isPending || update.isPending}><Plus size={16} /> {editingProduct ? update.isPending ? "Updating…" : "Save changes" : create.isPending ? "Saving product…" : "Save Product"}</button>
             </div>
           </div>
         </form>
       </section>}
-      <section id="product-catalogue" className="panel product-table-panel">
+      {mode === "list" && <section id="product-catalogue" className="panel product-table-panel">
         <div className="products-toolbar">
           <div><div className="eyebrow">PRODUCT LIST</div><h2>Catalogue</h2></div>
           <label className="table-search"><Search size={15} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Find by name, SKU or barcode" /></label>
@@ -1342,13 +1415,14 @@ function ProductsPage({ user }: { user: User }) {
             <option value="name">Sort: Name</option><option value="price">Sort: Selling price</option><option value="stock">Sort: Stock quantity</option>
           </select>
           <button className="small-action" type="button" onClick={() => setDirection((current) => current === "asc" ? "desc" : "asc")} title={`Sort ${direction === "asc" ? "ascending" : "descending"}`}><ArrowUpDown size={14} /> {direction === "asc" ? "Ascending" : "Descending"}</button>
+          {canManage && <label className="product-include-inactive"><input type="checkbox" checked={includeInactive} onChange={(event) => setIncludeInactive(event.target.checked)} /> Include inactive / awaiting price</label>}
           {canManage && <>
             <label className={`small-action file-action ${importing ? "is-disabled" : ""}`}><Upload size={14} /> {importing ? "Importing…" : "Import CSV"}<input type="file" accept=".csv,text/csv" disabled={importing} onChange={(event) => { const file = event.target.files?.[0]; if (file) { if (file.size > 5 * 1024 * 1024) setFormError("CSV files must be 5 MB or smaller."); else void importProducts(file); } event.currentTarget.value = ""; }} /></label>
           </>}
           <button className="small-action" type="button" onClick={() => void exportProducts()}><Download size={14} /> Export CSV</button>
         </div>
         {importResult && <div role="status" className="import-result">
-          <strong>Imported {importResult.imported} product{importResult.imported === 1 ? "" : "s"}.</strong>
+          <strong>Imported {importResult.imported} product{importResult.imported === 1 ? "" : "s"}{importResult.inactive ? `; ${importResult.inactive} inactive awaiting price` : ""}.</strong>
           {importResult.failureCount > 0 && <span>{importResult.failureCount} row(s) need attention: {importResult.failures.join(" · ")}{importResult.failureCount > importResult.failures.length ? " · More errors omitted" : ""}</span>}
         </div>}
         {products.isError && <ErrorBanner message={getErrorMessage(products.error)} onRetry={() => void products.refetch()} />}
@@ -1358,8 +1432,10 @@ function ProductsPage({ user }: { user: User }) {
             <thead><tr><th>PRODUCT</th><th>SKU / BARCODE</th><th>CATEGORY</th><th>SELLING PRICE</th><th>PURCHASE COST</th><th>AVAILABLE</th><th>STATUS</th>{canManage && <th>ACTION</th>}</tr></thead>
             <tbody>{rows.map((product) => {
               const stock = Number(product.stock);
-              const status = stock <= 0 ? "OUT OF STOCK" : stock <= Number(product.reorderLevel) ? "LOW STOCK" : "IN STOCK";
-              const statusClass = stock <= 0 ? "status-out" : status === "LOW STOCK" ? "status-low" : "";
+              const status = !product.isActive
+                ? Number(product.sellingPrice) <= 0 ? "INACTIVE · PRICE REQUIRED" : "INACTIVE"
+                : stock <= 0 ? "OUT OF STOCK" : stock <= Number(product.reorderLevel) ? "LOW STOCK" : "IN STOCK";
+              const statusClass = !product.isActive ? "status-inactive" : stock <= 0 ? "status-out" : status === "LOW STOCK" ? "status-low" : "";
               return <tr key={product.id}>
                 <td><div className="table-product-name">
                   {product.hasImage
@@ -1374,25 +1450,8 @@ function ProductsPage({ user }: { user: User }) {
                 <td className="stock-cell">{Number(product.stock).toLocaleString("en-KE", { maximumFractionDigits: 3 })}</td>
                 <td><span className={`product-status ${statusClass}`}><i /> {status}</span></td>
                 {canManage && <td className="row-actions">
-                  <button className="small-action" onClick={() => {
-                    setEditingProduct(product);
-                    setProductFormOpen(true);
-                    setImageFile(null);
-                    setLookupImageUrl(null);
-                    autoLookupValuesRef.current = {};
-                    lastLookupBarcodeRef.current = "";
-                    lastLookupResultRef.current = null;
-                    setFormError("");
-                    setLookupMessage("");
-                    form.reset({
-                      sku: product.sku, barcode: product.barcode ?? "", name: product.name,
-                      brand: product.brand ?? "", packageSize: product.packageSize ?? "", description: product.description ?? "", category: product.category,
-                      unit: product.unit as ProductForm["unit"], sellingPrice: product.sellingPrice,
-                      purchasePrice: product.purchasePrice ?? "", taxRate: product.taxRate,
-                      reorderLevel: product.reorderLevel, openingStock: "0",
-                    });
-                  }}>Edit</button>
-                  {stock <= 0 && <button className="small-action small-action-danger" onClick={() => archive.mutate(product.id)} disabled={archive.isPending}>Archive</button>}
+                  <button className="small-action" onClick={() => navigate("/products/add", { state: { product } })}>Edit</button>
+                  {product.isActive && stock <= 0 && <button className="small-action small-action-danger" onClick={() => archive.mutate(product.id)} disabled={archive.isPending}>Archive</button>}
                 </td>}
               </tr>;
             })}</tbody>
@@ -1402,7 +1461,7 @@ function ProductsPage({ user }: { user: User }) {
             <div><button className="small-action" disabled={page <= 1} onClick={() => setPage((current) => Math.max(1, current - 1))}>Previous</button><span>Page {page} of {Math.max(pagination?.totalPages ?? 1, 1)}</span><button className="small-action" disabled={page >= (pagination?.totalPages ?? 1)} onClick={() => setPage((current) => current + 1)}>Next</button></div>
           </div>
         </> : <EmptyState title="No products match these filters" detail="Adjust the search or filters, or register a new product." />}
-      </section>
+      </section>}
       {barcodeCameraOpen && <div className="product-barcode-backdrop" role="dialog" aria-modal="true" aria-labelledby="product-barcode-title">
         <section className="product-barcode-dialog">
           <button className="product-barcode-close" type="button" aria-label="Close barcode scanner" onClick={() => { setBarcodeCameraOpen(false); stopProductCamera(); }}><X size={18} /></button>

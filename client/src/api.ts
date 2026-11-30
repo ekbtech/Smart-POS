@@ -26,7 +26,7 @@ export type Product = {
   packageSize?: string | null;
   description?: string | null;
   category: string;
-  unit: "piece" | "packet" | "carton" | "kg" | "g" | "litre" | "ml";
+  unit: "piece" | "pack" | "packet" | "carton" | "kg" | "g" | "litre" | "ml" | "block" | "book" | "box" | "ream" | "roll" | "set";
   sellingPrice: string;
   purchasePrice: string | null;
   taxRate: string;
@@ -34,6 +34,7 @@ export type Product = {
   stock: string;
   barcode: string | null;
   hasImage: boolean;
+  isActive: boolean;
 };
 
 export type DashboardSummary = {

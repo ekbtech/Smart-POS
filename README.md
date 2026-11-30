@@ -88,6 +88,10 @@ At POS checkout, USB/keyboard-emulating scanners and paired phone scanners resol
 
 Run `npm run db:migrate` to apply migrations `016_product_lookup_fields.sql` and `017_product_description.sql` before deploying these fields. They are additive and preserve existing catalogue data. Registration lookup requires outbound HTTPS access from the API to `world.openfoodfacts.org` and `api.upcitemdb.com`; checkout does not make an external request. Online product details can be incomplete or incorrect, so review them before saving. The scanner uses the existing ZXing library and requires a trusted HTTPS browser context for camera access.
 
+### Importing unpriced catalogues
+
+The Products CSV importer accepts up to 1,000 products per file. A blank or zero selling price imports the product as inactive with zero opening stock, so it remains out of POS checkout, sales, and purchase selectors until priced. Managers can enable **Include inactive / awaiting price**, edit a product, enter a positive selling price, and select **Activate after saving**. Rows with a positive selling price retain the regular active-product import behavior. The importer supports the bookshop units `Piece`, `Pack`, `Book`, `Block`, `Box`, `Ream`, `Roll`, and `Set` (stored as lowercase unit identifiers); no database migration is needed because product units use a `VARCHAR` column.
+
 The seed command refuses to run without an explicitly configured admin password. Keep `.env` private.
 
 ## API
