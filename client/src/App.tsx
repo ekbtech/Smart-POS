@@ -1032,7 +1032,7 @@ function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
     queryFn: async ({ pageParam }) => (await api.get<{
       products: Product[];
       pagination: { page: number; pageSize: number; total: number; totalPages: number };
-    }>("/products", { params: { ...filters, page: pageParam, pageSize: 20 } })).data,
+    }>("/products", { params: { ...filters, page: pageParam, pageSize: 100 } })).data,
     getNextPageParam: (lastPage) => lastPage.pagination.page < lastPage.pagination.totalPages
       ? lastPage.pagination.page + 1
       : undefined,
