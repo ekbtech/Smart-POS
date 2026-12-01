@@ -1,6 +1,6 @@
 # Smart POS
 
-A React + TypeScript retail operations application with an Express API and MySQL persistence. The current foundation includes authenticated, role-gated access; branch-scoped staff management; an editable product catalogue; inventory adjustments, expiry batches, physical stock counts, and inter-branch transfers; supplier and purchase-order workflows; customer records; cashier shifts and cash movements; expense submissions and approvals; sales history and cash refunds; transactional cash, verified bank-transfer, cash/bank split, and configuration-gated Daraja M-Pesa checkout; and branch-scoped reports with CSV export.
+A React + TypeScript retail operations application with an Express API and MySQL persistence. The current foundation includes authenticated, role-gated access; branch-scoped staff management; an editable product catalogue; inventory adjustments, expiry batches, physical stock counts, and inter-branch transfers; supplier and purchase-order workflows; customer records; cashier shifts and cash movements; expense submissions and approvals; sales history and cash refunds; transactional cash, verified bank-transfer, cash/bank split, and configuration-gated Daraja STK/C2B payments with cashier confirmation; and branch-scoped reports with CSV export.
 
 ## Requirements
 
@@ -40,7 +40,7 @@ Railpack installs dependencies for the root npm workspace before running the bui
 
 For a brand-new, empty database only, temporarily set `SEED_ADMIN_EMAIL`, a strong `SEED_ADMIN_PASSWORD`, and `SEED_SAMPLE_PRODUCTS=false` on the web service, then run `node server/dist/seed.js` once from the Railway service shell. Remove the temporary seed variables after creating the administrator. Do not seed an existing database; a new Railway MySQL service does not contain existing local business data.
 
-Run the app on a persistent Railway plan for shop operations, and configure database backups before using real transactions. If enabling Daraja M-Pesa, set its callback URL to the generated HTTPS domain ending in `/api/mpesa/callback`.
+Run the app on a persistent Railway plan for shop operations, and configure database backups before using real transactions. For STK Push, set `MPESA_CALLBACK_URL` to the generated HTTPS domain ending in `/api/mpesa/callback`. For direct PayBill or Till payments, also set `MPESA_C2B_PAYMENT_TYPE`, a URL-safe `MPESA_C2B_CALLBACK_TOKEN` of at least 32 characters, `MPESA_C2B_VALIDATION_URL`, and `MPESA_C2B_CONFIRMATION_URL` to the matching C2B callback paths. C2B reuses `MPESA_CONSUMER_KEY` and `MPESA_CONSUMER_SECRET` unless `MPESA_C2B_CONSUMER_KEY` and `MPESA_C2B_CONSUMER_SECRET` are set; then have an administrator register the URLs from the M-Pesa Payments workspace.
 
 ### Automatic 80mm receipt printing (QZ Tray)
 
@@ -98,7 +98,7 @@ The seed command refuses to run without an explicitly configured admin password.
 
 The API is served under `/api`. Authentication, staff, dashboard, reports, catalogue, checkout, inventory, supplier, purchase order, customer, shift, expense, and refund endpoints are documented in [docs/API.md](./docs/API.md).
 
-All monetary values are stored as MySQL `DECIMAL`. The sale API computes prices and totals from the database, locks inventory rows, rejects insufficient stock by default, and commits sale, payments, stock movements, and audit data in one transaction. Cash and administrator-verified bank transfers are supported, including cash/bank split tender. Daraja M-Pesa STK Push is implemented server-side but remains unavailable until credentials and a publicly reachable HTTPS callback URL are configured. Card terminal references are recorded after cashier confirmation; the POS does not independently verify them with a card provider. Run `npm run db:migrate` to apply `server/migrations/019_mpesa_payment_requests.sql` before enabling M-Pesa. Do not treat initiated or unconfirmed external payments as paid.
+All monetary values are stored as MySQL `DECIMAL`. The sale API computes prices and totals from the database, locks inventory rows, rejects insufficient stock by default, and commits sale, payments, stock movements, and audit data in one transaction. Cash and administrator-verified bank transfers are supported, including cash/bank split tender. Daraja STK Push and direct C2B PayBill/Till payments are implemented server-side. A sale is finalized only after provider verification and an authorized cashier confirms it; ambiguous direct payments remain unmatched. Configure server-side Daraja credentials and public HTTPS callback URLs, and register C2B URLs with Daraja before taking direct payments. Card terminal references are recorded after cashier confirmation; the POS does not independently verify them with a card provider. Run `npm run db:migrate` to apply all migrations, including `server/migrations/026_mpesa_c2b_payments.sql`, before enabling the expanded M-Pesa workflows. Do not treat initiated or unconfirmed external payments as paid.
 
 ## Project layout
 

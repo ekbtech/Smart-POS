@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  getMpesaAvailability, mpesaCallbackSchema, mpesaPaymentRequestSchema, normalizeKenyanPhone,
+  getC2bAvailability, getMpesaAvailability, mpesaCallbackSchema, mpesaC2bCallbackSchema,
+  isMpesaC2bPaymentMatch, mpesaPaymentRequestSchema, normalizeKenyanPhone, uniqueMpesaC2bMatch,
+  validateMpesaC2bRequest,
 } from "./mpesa.js";
 
 afterEach(() => vi.unstubAllEnvs());
@@ -26,6 +28,15 @@ describe("M-Pesa payment validation", () => {
     expect(mpesaPaymentRequestSchema.safeParse({
       ...request,
       items: [...request.items, { productId: 3, quantity: "1" }],
+    }).success).toBe(false);
+    expect(mpesaPaymentRequestSchema.safeParse({
+      ...request,
+      paymentMethod: "c2b_direct",
+    }).success).toBe(true);
+    expect(mpesaPaymentRequestSchema.safeParse({
+      ...request,
+      paymentMethod: "c2b_direct",
+      phone: undefined,
     }).success).toBe(false);
   });
 
@@ -83,5 +94,79 @@ describe("M-Pesa payment validation", () => {
       ...callback,
       Body: { stkCallback: { ...callback.Body.stkCallback, ResultCode: "success" } },
     }).success).toBe(false);
+  });
+
+  it("requires public C2B callback URLs and only exposes non-secret setup diagnostics", () => {
+    vi.stubEnv("MPESA_ENVIRONMENT", "sandbox");
+    vi.stubEnv("MPESA_CONSUMER_KEY", "");
+    vi.stubEnv("MPESA_CONSUMER_SECRET", "");
+    vi.stubEnv("MPESA_C2B_CONSUMER_KEY", "c2b-test-key");
+    vi.stubEnv("MPESA_C2B_CONSUMER_SECRET", "must-not-be-returned");
+    vi.stubEnv("MPESA_C2B_SHORTCODE", "123456");
+    vi.stubEnv("MPESA_C2B_CALLBACK_TOKEN", "test-c2b-callback-token-123456789012345");
+    vi.stubEnv("MPESA_C2B_PAYMENT_TYPE", "paybill");
+    vi.stubEnv("MPESA_C2B_VALIDATION_URL", "https://api.example.com/api/mpesa/c2b/validation");
+    vi.stubEnv("MPESA_C2B_CONFIRMATION_URL", "http://localhost/api/mpesa/c2b/confirmation");
+    expect(getC2bAvailability().configured).toBe(false);
+    expect(getC2bAvailability().reason).toContain("MPESA_C2B_CONFIRMATION_URL");
+    expect(getC2bAvailability().reason).not.toContain("must-not-be-returned");
+
+    vi.stubEnv("MPESA_C2B_CONFIRMATION_URL", "https://api.example.com/api/mpesa/c2b/confirmation");
+    expect(getC2bAvailability()).toMatchObject({
+      configured: true,
+      shortcode: "123456",
+      paymentType: "paybill",
+      accountReferenceRequired: true,
+    });
+  });
+
+  it("validates C2B callbacks and rejects a different shortcode or invalid amount", () => {
+    vi.stubEnv("MPESA_ENVIRONMENT", "sandbox");
+    vi.stubEnv("MPESA_CONSUMER_KEY", "test-key");
+    vi.stubEnv("MPESA_CONSUMER_SECRET", "test-secret");
+    vi.stubEnv("MPESA_C2B_SHORTCODE", "123456");
+    vi.stubEnv("MPESA_C2B_CALLBACK_TOKEN", "test-c2b-callback-token-123456789012345");
+    vi.stubEnv("MPESA_C2B_VALIDATION_URL", "https://api.example.com/api/mpesa/c2b/validation");
+    vi.stubEnv("MPESA_C2B_CONFIRMATION_URL", "https://api.example.com/api/mpesa/c2b/confirmation");
+    const callback = {
+      TransID: "QWERTY12345",
+      TransTime: "20260411101530",
+      TransAmount: "250.00",
+      BusinessShortCode: "123456",
+      BillRefNumber: "A1B2C3D4",
+      MSISDN: "254712345678",
+    };
+    expect(mpesaC2bCallbackSchema.safeParse(callback).success).toBe(true);
+    const token = "test-c2b-callback-token-123456789012345";
+    expect(validateMpesaC2bRequest(callback, token)).toEqual({ ResultCode: 0, ResultDesc: "Accepted" });
+    expect(validateMpesaC2bRequest(callback, "wrong-token"))
+      .toEqual({ ResultCode: 1, ResultDesc: "Rejected" });
+    expect(validateMpesaC2bRequest({ ...callback, BusinessShortCode: "654321" }, token))
+      .toEqual({ ResultCode: 1, ResultDesc: "Rejected" });
+    expect(mpesaC2bCallbackSchema.safeParse({ ...callback, TransAmount: "1.999" }).success).toBe(false);
+    expect(validateMpesaC2bRequest({ ...callback, TransAmount: "0" }, token))
+      .toEqual({ ResultCode: 1, ResultDesc: "Rejected" });
+  });
+
+  it("only considers exact C2B amount, phone and supplied reference matches", () => {
+    const payment = {
+      businessShortcode: "123456",
+      amount: "250.00",
+      phone: "254712345678",
+      accountReference: "AB12CD34",
+    };
+    const request = {
+      amount: "250.00",
+      phone: "254712345678",
+      accountReference: "AB12CD34",
+    };
+    expect(isMpesaC2bPaymentMatch(payment, request, "123456", "paybill")).toBe(true);
+    expect(isMpesaC2bPaymentMatch(payment, { ...request, amount: "250.01" }, "123456", "paybill")).toBe(false);
+    expect(isMpesaC2bPaymentMatch(payment, { ...request, phone: "254711111111" }, "123456", "paybill")).toBe(false);
+    expect(isMpesaC2bPaymentMatch(payment, { ...request, accountReference: "WRONG" }, "123456", "paybill")).toBe(false);
+    expect(isMpesaC2bPaymentMatch({ ...payment, accountReference: "" }, request, "123456", "paybill")).toBe(false);
+    expect(isMpesaC2bPaymentMatch({ ...payment, accountReference: "" }, request, "123456", "till")).toBe(true);
+    expect(uniqueMpesaC2bMatch([request])).toEqual(request);
+    expect(uniqueMpesaC2bMatch([request, request])).toBeUndefined();
   });
 });

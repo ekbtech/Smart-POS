@@ -55,8 +55,12 @@ import {
   scannerAckSchema, scannerPairSchema, scannerScanSchema, submitScannerBarcode,
 } from "./mobile-scanner.js";
 import {
-  cancelFailedMpesaPayment, getMpesaAvailability, getMpesaPaymentStatus, mpesaPaymentRequestSchema,
-  receiveMpesaCallback, startMpesaPayment,
+  cancelFailedMpesaPayment, confirmMpesaPayment,
+  getMpesaC2bMatchCandidates, getMpesaPaymentConfiguration, getMpesaPaymentStatus,
+  listMpesaIncomingPayments, matchMpesaC2bPayment, mpesaC2bMatchSchema,
+  mpesaIncomingPaymentQuerySchema, mpesaPaymentEvents, mpesaPaymentRequestSchema,
+  receiveMpesaC2bConfirmation, receiveMpesaCallback, registerMpesaC2bCallbacks,
+  startMpesaPayment, validateMpesaC2bRequest,
 } from "./mpesa.js";
 import {
   canViewAllTransactions, listTransactions, transactionHistoryQuerySchema, transactionsToCsv,
@@ -1438,8 +1442,8 @@ app.post("/api/bank-transfer-verifications/:id/decision", authenticate, requireR
   }
 });
 
-app.get("/api/mpesa/config", authenticate, authenticatePos, requireModule("pos"), (_req, res) => {
-  res.json({ mpesa: getMpesaAvailability() });
+app.get("/api/mpesa/config", authenticate, requireModule("pos"), requireRoles("admin", "manager", "cashier"), (_req, res) => {
+  res.json({ mpesa: getMpesaPaymentConfiguration() });
 });
 
 app.post("/api/mpesa/payments", authenticate, authenticatePos, requireModule("pos"), requireRoles("admin", "manager", "cashier"), (req, res, next) => {
@@ -1464,13 +1468,84 @@ app.get("/api/mpesa/payments/:id", authenticate, authenticatePos, requireModule(
   void getMpesaPaymentStatus(id, req.user!).then((payment) => res.json({ payment }), next);
 });
 
+app.post("/api/mpesa/payments/:id/confirm", authenticate, requireModule("pos"), requireRoles("admin", "manager", "cashier"), (req, res, next) => {
+  const id = typeof req.params.id === "string" ? req.params.id : "";
+  void confirmMpesaPayment(id, req.user!).then((payment) => res.json({ payment }), next);
+});
+
 app.post("/api/mpesa/payments/:id/cancel", authenticate, authenticatePos, requireModule("pos"), requireRoles("admin", "manager", "cashier"), (req, res, next) => {
   const id = typeof req.params.id === "string" ? req.params.id : "";
   void cancelFailedMpesaPayment(id, req.user!).then((payment) => res.json({ payment }), next);
 });
 
+app.get("/api/mpesa/incoming-payments", authenticate, requireModule("pos"), requireRoles("admin", "manager", "cashier"), (req, res, next) => {
+  const filters = mpesaIncomingPaymentQuerySchema.safeParse(req.query);
+  if (!filters.success) {
+    next(new HttpError(400, "Invalid M-Pesa dashboard filters."));
+    return;
+  }
+  void listMpesaIncomingPayments(filters.data, req.user!).then((payments) => res.json(payments), next);
+});
+
+app.get("/api/mpesa/incoming-payments/:transactionCode/candidates", authenticate, requireModule("pos"), requireRoles("admin", "manager", "cashier"), (req, res, next) => {
+  const transactionCode = typeof req.params.transactionCode === "string" ? req.params.transactionCode : "";
+  void getMpesaC2bMatchCandidates(transactionCode, req.user!).then((result) => res.json(result), next);
+});
+
+app.post("/api/mpesa/incoming-payments/:transactionCode/match", authenticate, requireModule("pos"), requireRoles("admin", "manager", "cashier"), (req, res, next) => {
+  const transactionCode = typeof req.params.transactionCode === "string" ? req.params.transactionCode : "";
+  try {
+    const input = mpesaC2bMatchSchema.parse(req.body);
+    void matchMpesaC2bPayment(transactionCode, input, req.user!).then(
+      (payment) => res.json({ payment }),
+      next,
+    );
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/mpesa/events", authenticate, requireModule("pos"), requireRoles("admin", "manager", "cashier"), (req, res) => {
+  res.status(200).set({
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",
+  });
+  res.flushHeaders();
+  res.write("retry: 5000\n\n");
+  const onPaymentUpdate = (branchId: number | null) => {
+    if (branchId === null ? !req.user!.roles.includes("admin")
+      : branchId !== req.user!.branchId && !req.user!.roles.includes("admin")) return;
+    res.write("event: mpesa-payment-update\ndata: {}\n\n");
+  };
+  const keepAlive = setInterval(() => res.write(": keepalive\n\n"), 25_000);
+  mpesaPaymentEvents.on("update", onPaymentUpdate);
+  res.on("close", () => {
+    clearInterval(keepAlive);
+    mpesaPaymentEvents.removeListener("update", onPaymentUpdate);
+  });
+});
+
+app.post("/api/mpesa/c2b/register", authenticate, requireModule("pos"), requireRoles("admin"), (_req, res, next) => {
+  void registerMpesaC2bCallbacks().then((result) => res.json({ result }), next);
+});
+
 app.post("/api/mpesa/callback", mpesaCallbackLimiter, (req, res, next) => {
   void receiveMpesaCallback(req.body).then(
+    () => res.json({ ResultCode: 0, ResultDesc: "Accepted" }),
+    next,
+  );
+});
+
+app.post("/api/mpesa/c2b/validation", mpesaCallbackLimiter, (req, res) => {
+  const callbackToken = typeof req.query.token === "string" ? req.query.token : undefined;
+  res.status(200).json(validateMpesaC2bRequest(req.body, callbackToken));
+});
+
+app.post("/api/mpesa/c2b/confirmation", mpesaCallbackLimiter, (req, res, next) => {
+  const callbackToken = typeof req.query.token === "string" ? req.query.token : undefined;
+  void receiveMpesaC2bConfirmation(req.body, callbackToken).then(
     () => res.json({ ResultCode: 0, ResultDesc: "Accepted" }),
     next,
   );

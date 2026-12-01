@@ -61,12 +61,41 @@ type BankTransferVerification = {
 };
 type MpesaPayment = {
   id: string;
-  status: "created" | "requesting" | "pending" | "verifying" | "succeeded" | "failed" | "unknown" | "cancelled";
+  status: "created" | "requesting" | "pending" | "verifying" | "paid_pending_confirmation" | "confirming" | "succeeded" | "failed" | "unknown" | "cancelled";
+  paymentMethod: "stk_push" | "c2b_direct";
   amount: string;
   description: string;
+  accountReference: string | null;
   saleId: number | null;
   receiptNumber: string | null;
   error: string | null;
+};
+type MpesaPaymentConfiguration = {
+  stkPush: { configured: boolean; reason: string | null; requiresWholeShillings: boolean };
+  c2b: {
+    configured: boolean;
+    reason: string | null;
+    shortcode: string | null;
+    paymentType: "paybill" | "till";
+    accountReferenceRequired: boolean;
+  };
+};
+type IncomingMpesaPayment = {
+  id: string;
+  source: "payment_request" | "unmatched_c2b";
+  paymentMethod: "stk_push" | "c2b_direct";
+  status: string;
+  amount: string;
+  phone: string | null;
+  accountReference: string | null;
+  description: string;
+  receiptNumber: string | null;
+  saleId: number | null;
+  cashier: string | null;
+  confirmedBy: string | null;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
 };
 const aggregateCartItems = (items: PosCartLine[]) => {
   const quantities = new Map<number, number>();
@@ -161,6 +190,7 @@ function getLandingPath(user: User): string {
 const workspaceNavigationItems = [
   { module: "dashboard", route: "/", label: "Overview", icon: <LayoutDashboard size={18} aria-hidden="true" /> },
   { module: "pos", route: "/pos", label: "Point of sale", icon: <ShoppingBasket size={18} aria-hidden="true" /> },
+  { module: "mpesa_payments", route: "/mpesa-payments", label: "M-Pesa Payments", icon: <Smartphone size={18} aria-hidden="true" /> },
   { module: "products", route: "/products", label: "Products", icon: <Boxes size={18} aria-hidden="true" /> },
   { module: "inventory", route: "/inventory", label: "Inventory", icon: <ArrowLeftRight size={18} aria-hidden="true" /> },
   { module: "purchases", route: "/purchases", label: "Purchasing", icon: <Truck size={18} aria-hidden="true" /> },
@@ -185,7 +215,9 @@ function WorkspaceNavigation({
         ? user.modules?.some((module) => module === "customers" || module === "suppliers")
         : item.module === "settings"
           ? canAccessSettings(user)
-          : user.modules?.includes(item.module))
+          : item.module === "mpesa_payments"
+            ? user.modules?.includes("pos") && user.roles.some((role) => ["admin", "manager", "cashier"].includes(role))
+            : user.modules?.includes(item.module))
         && (item.module !== "cashier_monitoring" || user.roles.some((role) => ["admin", "manager"].includes(role)))
         && (item.module !== "sales" || hasTransactionHistoryAccess(user)) ? (
             <NavLink
@@ -221,6 +253,207 @@ function AccessDeniedPage() {
   </div></section>;
 }
 
+function mpesaStatusLabel(status: string) {
+  if (status === "paid_pending_confirmation") return "Awaiting cashier confirmation";
+  if (status === "confirming") return "Finalizing sale";
+  if (status === "succeeded") return "Confirmed";
+  if (status === "unmatched") return "Unmatched incoming payment";
+  if (status === "pending") return "Waiting for customer payment";
+  if (status === "verifying") return "Verifying with Daraja";
+  if (status === "unknown") return "Outcome unknown";
+  if (status === "failed" || status === "cancelled") return "Failed";
+  return status.replaceAll("_", " ");
+}
+
+function MpesaPaymentsPage({ user }: { user: User }) {
+  const queryClient = useQueryClient();
+  const isAdmin = user.roles.includes("admin");
+  const [filters, setFilters] = useState({
+    status: "all",
+    from: "",
+    to: "",
+    search: "",
+  });
+  const [matchTransactionCode, setMatchTransactionCode] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<{ type: "success" | "error"; message: string } | null>(null);
+  const mpesaConfig = useQuery({
+    queryKey: ["mpesa-config"],
+    queryFn: async () => (await api.get<{ mpesa: MpesaPaymentConfiguration }>("/mpesa/config")).data.mpesa,
+    staleTime: 60_000,
+  });
+  const incomingPayments = useQuery({
+    queryKey: ["mpesa-incoming", filters],
+    queryFn: async () => (await api.get<{ payments: IncomingMpesaPayment[] }>("/mpesa/incoming-payments", {
+      params: {
+        ...filters,
+        from: filters.from || undefined,
+        to: filters.to || undefined,
+        search: filters.search.trim(),
+      },
+    })).data.payments,
+    refetchInterval: 15_000,
+  });
+  const candidates = useQuery({
+    queryKey: ["mpesa-match-candidates", matchTransactionCode],
+    queryFn: async () => (await api.get<{ candidates: Array<{
+      id: string;
+      amount: string;
+      phone: string;
+      accountReference: string | null;
+      cashier: string;
+      createdAt: string;
+    }> }>(`/mpesa/incoming-payments/${encodeURIComponent(matchTransactionCode!)}/candidates`)).data.candidates,
+    enabled: Boolean(matchTransactionCode),
+  });
+  useEffect(() => {
+    const apiBaseUrl = (api.defaults.baseURL ?? "/api").replace(/\/+$/, "");
+    const source = new EventSource(new URL(`${apiBaseUrl}/mpesa/events`, window.location.href), { withCredentials: true });
+    const refresh = () => void queryClient.invalidateQueries({ queryKey: ["mpesa-incoming"] });
+    source.addEventListener("mpesa-payment-update", refresh);
+    return () => {
+      source.removeEventListener("mpesa-payment-update", refresh);
+      source.close();
+    };
+  }, [queryClient]);
+  const registerCallbacks = useMutation({
+    mutationFn: async () => (await api.post<{ result: { registered: boolean; description: string } }>("/mpesa/c2b/register")).data.result,
+    onSuccess: (result) => {
+      setActionNotice({ type: "success", message: result.description });
+      void mpesaConfig.refetch();
+    },
+    onError: (error) => setActionNotice({ type: "error", message: getErrorMessage(error) }),
+  });
+  const confirmPayment = useMutation({
+    mutationFn: async (id: string) => (await api.post<{ payment: { status: string; saleId: number } }>(`/mpesa/payments/${id}/confirm`)).data.payment,
+    onSuccess: (payment) => {
+      setActionNotice({ type: "success", message: `Payment confirmed. Sale #${payment.saleId} is complete.` });
+      void queryClient.invalidateQueries({ queryKey: ["mpesa-incoming"] });
+    },
+    onError: (error) => setActionNotice({ type: "error", message: getErrorMessage(error) }),
+  });
+  const matchPayment = useMutation({
+    mutationFn: async ({ transactionCode, paymentRequestId }: { transactionCode: string; paymentRequestId: string }) =>
+      api.post(`/mpesa/incoming-payments/${encodeURIComponent(transactionCode)}/match`, { paymentRequestId }),
+    onSuccess: () => {
+      setMatchTransactionCode(null);
+      setActionNotice({ type: "success", message: "Direct payment matched. A cashier must still confirm it before the sale is finalized." });
+      void queryClient.invalidateQueries({ queryKey: ["mpesa-incoming"] });
+    },
+    onError: (error) => setActionNotice({ type: "error", message: getErrorMessage(error) }),
+  });
+  const payments = incomingPayments.data ?? [];
+  const awaitingConfirmation = payments.filter((payment) => payment.status === "paid_pending_confirmation").length;
+  const unmatchedCount = payments.filter((payment) => payment.status === "unmatched").length;
+  const confirmedCount = payments.filter((payment) => payment.status === "succeeded").length;
+  const c2b = mpesaConfig.data?.c2b;
+  return (
+    <section className="page-content mpesa-dashboard-page">
+      <div className="page-heading">
+        <div>
+          <div className="eyebrow"><span className="eyebrow-dot" /> PAYMENT OPERATIONS</div>
+          <h1>Incoming M-Pesa payments</h1>
+          <p>Review Daraja-confirmed payments, safely match direct payments, and finalize sales.</p>
+        </div>
+        <div className="dashboard-heading-actions">
+          <button className="dashboard-refresh" type="button" onClick={() => void incomingPayments.refetch()} disabled={incomingPayments.isFetching}>
+            <RefreshCw size={15} className={incomingPayments.isFetching ? "dashboard-refreshing" : ""} />
+            <span>{incomingPayments.isFetching ? "Refreshing" : "Refresh"}</span>
+          </button>
+          <Link to="/pos" className="button button-dark"><ShoppingCart size={17} /> Open POS</Link>
+        </div>
+      </div>
+      {incomingPayments.isError && <ErrorBanner message={getErrorMessage(incomingPayments.error)} onRetry={() => void incomingPayments.refetch()} />}
+      {mpesaConfig.isError && <ErrorBanner message={getErrorMessage(mpesaConfig.error)} onRetry={() => void mpesaConfig.refetch()} />}
+      {actionNotice && <div className={`mpesa-dashboard-notice ${actionNotice.type}`} role={actionNotice.type === "error" ? "alert" : "status"}>{actionNotice.message}</div>}
+      <div className="metric-grid">
+        <MetricCard label="AWAITING CONFIRMATION" value={String(awaitingConfirmation)} caption="Provider-verified, not yet finalized" icon={<RefreshCw size={19} />} tone="amber" loading={incomingPayments.isPending} />
+        <MetricCard label="UNMATCHED C2B" value={String(unmatchedCount)} caption="Requires a safe sale match" icon={<Search size={19} />} tone="amber" loading={incomingPayments.isPending} />
+        <MetricCard label="CONFIRMED SALES" value={String(confirmedCount)} caption="M-Pesa payments finalized" icon={<Banknote size={19} />} tone="green" loading={incomingPayments.isPending} />
+      </div>
+      {c2b && <section className="panel mpesa-setup-panel">
+        <div className="panel-heading">
+          <div><div className="eyebrow">DIRECT PAYMENTS</div><h2>{c2b.configured ? `${c2b.paymentType === "paybill" ? "Paybill" : "Till"} configured` : "C2B setup required"}</h2></div>
+          {isAdmin && c2b.configured && <button className="button button-dark" type="button" disabled={registerCallbacks.isPending} onClick={() => registerCallbacks.mutate()}>
+            {registerCallbacks.isPending ? "Registering…" : "Register C2B callback URLs"}
+          </button>}
+        </div>
+        {c2b.configured
+          ? <p>Incoming payments are recorded from the Safaricom confirmation callback. Configure this shortcode in Daraja and register the validation and confirmation URLs before accepting direct payments. {c2b.paymentType === "till" && "Till transactions without a callback reference remain unmatched and need manual review."}</p>
+          : <p className="mpesa-config-error">{c2b.reason} Add the C2B server settings, then register callback URLs with Daraja.</p>}
+      </section>}
+      <section className="panel mpesa-table-panel">
+        <div className="panel-heading">
+          <div><div className="eyebrow">BRANCH RECONCILIATION</div><h2>Payment activity</h2></div>
+        </div>
+        <div className="mpesa-payment-filters">
+          <label>Status
+            <select value={filters.status} onChange={(event) => setFilters({ ...filters, status: event.target.value })}>
+              <option value="all">All activity</option>
+              <option value="pending">Waiting for payment</option>
+              <option value="awaiting_confirmation">Awaiting cashier confirmation</option>
+              <option value="unmatched">Unmatched direct payments</option>
+              <option value="confirmed">Confirmed</option>
+              <option value="failed">Failed</option>
+            </select>
+          </label>
+          <label>From<input type="date" value={filters.from} onChange={(event) => setFilters({ ...filters, from: event.target.value })} /></label>
+          <label>To<input type="date" value={filters.to} onChange={(event) => setFilters({ ...filters, to: event.target.value })} /></label>
+          <label>Search<input value={filters.search} onChange={(event) => setFilters({ ...filters, search: event.target.value })} placeholder="Phone, reference, receipt" /></label>
+        </div>
+        {incomingPayments.isPending ? <LoadingRows /> : payments.length ? (
+          <div className="operation-table-wrap mpesa-payment-table-wrap">
+            <table className="operation-table mpesa-payment-table">
+              <thead><tr><th>Received</th><th>Payment</th><th>Amount</th><th>Phone / reference</th><th>Cashier</th><th>Status</th><th>Action</th></tr></thead>
+              <tbody>{payments.map((payment) => <tr key={`${payment.source}-${payment.id}`}>
+                <td>{new Date(payment.createdAt).toLocaleString("en-KE", { dateStyle: "short", timeStyle: "short" })}</td>
+                <td>
+                  <strong>{payment.paymentMethod === "stk_push" ? "STK Push" : "Direct C2B"}</strong>
+                  <small>{payment.receiptNumber ?? payment.description}</small>
+                </td>
+                <td><strong>{money(payment.amount)}</strong></td>
+                <td><span>{payment.phone ?? "—"}</span><small>{payment.accountReference ?? "No account reference"}</small></td>
+                <td>{payment.cashier ?? "Unassigned"}</td>
+                <td><span className={`mpesa-status-badge status-${payment.status}`}>{mpesaStatusLabel(payment.status)}</span>
+                  {payment.error && <small className="mpesa-row-error">{payment.error}</small>}
+                  {payment.confirmedBy && <small>Confirmed by {payment.confirmedBy}</small>}
+                  {payment.saleId && <small>Sale #{payment.saleId}</small>}
+                </td>
+                <td>{payment.status === "paid_pending_confirmation"
+                  ? <button className="button button-dark mpesa-row-action" type="button" disabled={confirmPayment.isPending} onClick={() => confirmPayment.mutate(payment.id)}>
+                    {confirmPayment.isPending ? "Finalizing…" : "Confirm & finalize"}
+                  </button>
+                  : payment.source === "unmatched_c2b"
+                    ? <button className="button button-dark mpesa-row-action" type="button" onClick={() => setMatchTransactionCode(payment.id)}>Find exact match</button>
+                    : payment.saleId
+                      ? <Link className="text-link" to="/sales">View sales</Link>
+                      : "—"}</td>
+              </tr>)}</tbody>
+            </table>
+          </div>
+        ) : <EmptyState title="No M-Pesa activity found" detail="Incoming payments and POS payment requests will appear here." />}
+      </section>
+      {matchTransactionCode && <div className="pos-confirm-screen" role="dialog" aria-modal="true" aria-labelledby="mpesa-match-title">
+        <section className="pos-payment-dialog mpesa-match-dialog">
+          <span className="pos-confirm-eyebrow">DIRECT PAYMENT RECONCILIATION</span>
+          <h2 id="mpesa-match-title">Match transaction {matchTransactionCode}</h2>
+          <p>Only exact amount and phone matches are shown. If the callback includes an account reference, it must also match. If no sale matches, do not force the payment onto another sale.</p>
+          {candidates.isPending ? <LoadingRows /> : candidates.isError
+            ? <ErrorBanner message={getErrorMessage(candidates.error)} onRetry={() => void candidates.refetch()} />
+            : candidates.data?.length
+              ? <div className="mpesa-match-candidates">{candidates.data.map((candidate) => <div key={candidate.id} className="mpesa-match-candidate">
+                <div><strong>{money(candidate.amount)}</strong><small>{candidate.cashier} · {candidate.phone} · {candidate.accountReference}</small></div>
+                <button className="confirm" type="button" disabled={matchPayment.isPending} onClick={() => matchPayment.mutate({ transactionCode: matchTransactionCode, paymentRequestId: candidate.id })}>
+                  {matchPayment.isPending ? "Matching…" : "Match sale"}
+                </button>
+              </div>)}</div>
+              : <EmptyState title="No exact pending sale matches" detail="The amount and customer phone must match, along with any account reference supplied by the provider." />}
+          <div className="pos-confirm-actions"><button className="cancel" disabled={matchPayment.isPending} onClick={() => setMatchTransactionCode(null)}>Close</button></div>
+        </section>
+      </div>}
+    </section>
+  );
+}
+
 function App() {
   if (window.location.pathname === "/mobile-scanner") return <MobileScannerPage />;
   return <AuthenticatedApp />;
@@ -242,6 +475,10 @@ function AuthenticatedApp() {
       <Route element={<AppShell user={me.data} />}>
         <Route index element={<LandingRoute user={me.data} />} />
         <Route path="/pos" element={<PermissionRoute module="pos" user={me.data}><PosEntryPage user={me.data} /></PermissionRoute>} />
+        <Route path="/mpesa-payments" element={me.data.modules?.includes("pos")
+          && me.data.roles.some((role) => ["admin", "manager", "cashier"].includes(role))
+          ? <MpesaPaymentsPage user={me.data} />
+          : <AccessDeniedPage />} />
         <Route path="/products" element={<PermissionRoute module="products" user={me.data}><ProductsLayout user={me.data} /></PermissionRoute>}>
           <Route index element={<Navigate to={canManageProducts(me.data) ? "/products/add" : "/products/list"} replace />} />
           <Route path="add" element={canManageProducts(me.data)
@@ -486,6 +723,7 @@ function AppShell({ user }: { user: User }) {
     "/settings/price-history": "Settings", "/settings/backups": "Settings", "/settings/offline-sync": "Settings",
     "/staff": "Settings", "/notifications": "Settings", "/price-history": "Settings", "/backups": "Settings",
     "/sync-monitor": "Settings", "/reports": "Reports", "/cashier-monitor": "Live cashiers",
+    "/mpesa-payments": "M-Pesa Payments",
   };
   const pageLabel = pageLabels[location.pathname];
   return (
@@ -3498,6 +3736,7 @@ function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id: numbe
   const [bankConfirmOpen, setBankConfirmOpen] = useState(false);
   const [splitConfirmOpen, setSplitConfirmOpen] = useState(false);
   const [mpesaDialogOpen, setMpesaDialogOpen] = useState(false);
+  const [mpesaPaymentMethod, setMpesaPaymentMethod] = useState<"stk_push" | "c2b_direct">("stk_push");
   const [mpesaPhone, setMpesaPhone] = useState("");
   const [mpesaDescription, setMpesaDescription] = useState("Retail sale");
   const [mpesaPaymentId, setMpesaPaymentId] = useState<string | null>(null);
@@ -3641,7 +3880,7 @@ function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id: numbe
   });
   const mpesaConfigQuery = useQuery({
     queryKey: ["mpesa-config"],
-    queryFn: async () => (await api.get<{ mpesa: { configured: boolean; reason: string | null; requiresWholeShillings: boolean } }>("/mpesa/config")).data.mpesa,
+    queryFn: async () => (await api.get<{ mpesa: MpesaPaymentConfiguration }>("/mpesa/config")).data.mpesa,
     staleTime: 60_000,
     retry: false,
   });
@@ -3895,6 +4134,7 @@ function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id: numbe
     mutationFn: async () => {
     if (!mpesaIdempotencyRef.current) mpesaIdempotencyRef.current = createUuid();
     return (await api.post<{ payment: MpesaPayment }>("/mpesa/payments", {
+      paymentMethod: mpesaPaymentMethod,
       items: aggregateCartItems(cart),
       discount: fromCents(discountAmountCents),
       phone: mpesaPhone.trim(),
@@ -3913,11 +4153,14 @@ function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id: numbe
     queryFn: async () => (await api.get<{ payment: MpesaPayment }>(`/mpesa/payments/${mpesaPaymentId}`)).data,
     enabled: Boolean(mpesaPaymentId),
     refetchInterval: (query) => ["succeeded", "failed", "cancelled", "unknown"].includes(query.state.data?.payment.status ?? "")
-    ? false
-    : 2_500,
+      ? false
+      : query.state.data?.payment.status === "paid_pending_confirmation" ? 7_500 : 2_500,
     retry: false,
   });
   const mpesaStatus = mpesaPaymentQuery.data?.payment.status;
+  const activeMpesaConfig = mpesaPaymentMethod === "stk_push"
+    ? mpesaConfigQuery.data?.stkPush
+    : mpesaConfigQuery.data?.c2b;
   const mpesaPaymentUnresolved = Boolean(mpesaPaymentId)
     && !["succeeded", "failed", "cancelled"].includes(mpesaStatus ?? "");
   const cancelMpesaPayment = useMutation({
@@ -3944,6 +4187,7 @@ function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id: numbe
     setBankVerification(null);
     setMpesaDialogOpen(false);
     setMpesaPaymentId(null);
+    setMpesaPaymentMethod("stk_push");
     setMpesaPhone("");
     setMpesaDescription("Retail sale");
     setMpesaError("");
@@ -3955,6 +4199,16 @@ function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id: numbe
     void queryClient.invalidateQueries({ queryKey: ["sales"] });
     window.requestAnimationFrame(() => scannerRef.current?.focus());
   };
+  const confirmMpesaPayment = useMutation({
+    mutationFn: async (id: string) => (await api.post<{ payment: { status: string; saleId: number } }>(`/mpesa/payments/${id}/confirm`)).data.payment,
+    onSuccess: (payment) => {
+      if (payment.saleId && mpesaSaleHandledRef.current !== payment.saleId) {
+        mpesaSaleHandledRef.current = payment.saleId;
+        completeMpesaSale(payment.saleId);
+      }
+    },
+    onError: (error) => setMpesaError(getErrorMessage(error)),
+  });
   useEffect(() => {
     const payment = mpesaPaymentQuery.data?.payment;
     if (payment?.status === "succeeded" && payment.saleId && mpesaSaleHandledRef.current !== payment.saleId) {
@@ -4703,7 +4957,17 @@ function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id: numbe
           ><X size={17} /></button>
           <span className="pos-confirm-eyebrow">M-PESA CHECKOUT</span>
           <h2 id="mpesa-payment-title">Request customer payment</h2>
-          <p className="mpesa-payment-intro">The customer will receive an STK Push on their phone. Do not mark the sale paid until Daraja verifies the payment.</p>
+          <p className="mpesa-payment-intro">{mpesaPaymentMethod === "stk_push"
+            ? "The customer will receive an STK Push. The sale stays open until Daraja verifies the payment and a cashier confirms it."
+            : "The customer pays directly to your Paybill or Till. The sale stays open until Daraja reports the payment and a cashier confirms it."}</p>
+          {!mpesaPaymentId && <div className="pos-method-options mpesa-method-options" role="group" aria-label="M-Pesa payment type">
+            <button type="button" className={mpesaPaymentMethod === "stk_push" ? "selected" : ""} onClick={() => setMpesaPaymentMethod("stk_push")}>
+              <strong>STK Push</strong><span>Request payment on the customer’s phone</span>
+            </button>
+            <button type="button" className={mpesaPaymentMethod === "c2b_direct" ? "selected" : ""} disabled={!mpesaConfigQuery.data?.c2b.configured} onClick={() => setMpesaPaymentMethod("c2b_direct")}>
+              <strong>Direct PayBill / Till</strong><span>Customer sends payment manually</span>
+            </button>
+          </div>}
           <label>Customer phone number
             <input
               type="tel"
@@ -4723,12 +4987,17 @@ function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id: numbe
           <label>Payment description
             <input maxLength={13} value={mpesaDescription} onChange={(event) => setMpesaDescription(event.target.value)} disabled={Boolean(mpesaPaymentId)} />
           </label>
-          {mpesaConfigQuery.data?.configured === false && <div className="mpesa-modal-notice" role="alert">
-            {mpesaConfigQuery.data.reason ?? "Daraja is not configured on the server."} Add server-side Daraja credentials and a reachable HTTPS callback URL.
+          {mpesaPaymentMethod === "c2b_direct" && mpesaConfigQuery.data?.c2b.configured && <div className="mpesa-modal-notice" role="status">
+            <strong>{mpesaConfigQuery.data.c2b.paymentType === "paybill" ? "Paybill" : "Till"} number:</strong> {mpesaConfigQuery.data.c2b.shortcode}.
+            {mpesaPaymentId && mpesaConfigQuery.data.c2b.accountReferenceRequired && mpesaPaymentQuery.data?.payment.accountReference && <> Account reference: <strong>{mpesaPaymentQuery.data.payment.accountReference}</strong>.</>}
+            {mpesaPaymentId && <span> Ask the customer to pay exactly {money(payableCents / 100)} from {mpesaPhone}.</span>}
+          </div>}
+          {activeMpesaConfig?.configured === false && <div className="mpesa-modal-notice" role="alert">
+            {activeMpesaConfig.reason ?? "Daraja is not configured on the server."} Add the required server-side credentials and reachable HTTPS callback URL.
           </div>}
           {mpesaConfigQuery.isError && <div className="mpesa-modal-notice" role="alert">M-Pesa availability could not be checked. Retry before accepting a payment.</div>}
           {!Number.isInteger(payableCents / 100) && cart.length > 0 && <div className="mpesa-modal-notice" role="alert">
-            Daraja STK Push accepts whole Kenyan shillings. Use cash or an approved split for totals with cents.
+            Daraja M-Pesa payments require whole Kenyan shillings. Use cash or an approved split for totals with cents.
           </div>}
           {mpesaError && <div className="mpesa-modal-notice" role="alert">{mpesaError}</div>}
           {mpesaPaymentQuery.isError && <div className="mpesa-modal-notice" role="alert">Payment status could not be checked. Retry status check before taking another payment.</div>}
@@ -4738,7 +5007,9 @@ function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id: numbe
                 : mpesaPaymentQuery.data.payment.status === "failed" ? "Payment failed"
                   : mpesaPaymentQuery.data.payment.status === "unknown" ? "Request outcome unknown"
                     : mpesaPaymentQuery.data.payment.status === "verifying" ? "Verifying with Daraja…"
-                      : "Processing"}
+                      : mpesaPaymentQuery.data.payment.status === "paid_pending_confirmation" ? "Payment verified — cashier confirmation required"
+                        : mpesaPaymentQuery.data.payment.status === "confirming" ? "Finalizing the sale…"
+                          : "Processing"}
             </strong>
             <span>{mpesaPaymentQuery.data.payment.status === "pending"
               ? "Ask the customer to enter their M-Pesa PIN on their phone."
@@ -4748,8 +5019,12 @@ function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id: numbe
                   ? mpesaPaymentQuery.data.payment.error ?? "The customer did not complete the payment."
                   : mpesaPaymentQuery.data.payment.status === "verifying"
                     ? "The callback is being checked against Daraja. The sale is not complete yet."
+                    : mpesaPaymentQuery.data.payment.status === "paid_pending_confirmation"
+                      ? "Daraja has confirmed the payment. Confirm it below to finalize the sale."
+                      : mpesaPaymentQuery.data.payment.status === "confirming"
+                        ? "The verified payment is being recorded as a sale."
                     : mpesaPaymentQuery.data.payment.status === "succeeded"
-                      ? "Payment confirmed. The register is ready for the next sale."
+                      ? "The payment was confirmed and the sale is complete."
                       : "Waiting for payment confirmation."}</span>
             {mpesaPaymentQuery.data.payment.receiptNumber && <small>M-Pesa code: {mpesaPaymentQuery.data.payment.receiptNumber}</small>}
           </div>}
@@ -4758,7 +5033,7 @@ function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id: numbe
               ? <button
                 className="confirm"
                 disabled={
-                  !mpesaConfigQuery.data?.configured
+                  !activeMpesaConfig?.configured
                   || mpesaConfigQuery.isLoading
                   || !/^(?:07[0-9]{8}|2547[0-9]{8})$/.test(mpesaPhone.trim())
                   || !mpesaDescription.trim()
@@ -4768,7 +5043,7 @@ function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id: numbe
                   || requestMpesaPayment.isPending
                 }
                 onClick={() => requestMpesaPayment.mutate()}
-              >{requestMpesaPayment.isPending ? "Sending request…" : "Send payment request"}</button>
+              >{requestMpesaPayment.isPending ? "Starting…" : mpesaPaymentMethod === "stk_push" ? "Send STK Push" : "Show payment instructions"}</button>
               : mpesaPaymentQuery.data?.payment.status === "failed"
                 ? <>
                   <button className="confirm" onClick={() => {
@@ -4781,14 +5056,23 @@ function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id: numbe
                     {cancelMpesaPayment.isPending ? "Cancelling…" : "Cancel request"}
                   </button>
                 </>
+                : mpesaPaymentQuery.data?.payment.status === "paid_pending_confirmation"
+                  ? <button className="confirm" disabled={confirmMpesaPayment.isPending} onClick={() => confirmMpesaPayment.mutate(mpesaPaymentId)}>
+                    {confirmMpesaPayment.isPending ? "Finalizing…" : "Confirm payment & complete sale"}
+                  </button>
                 : mpesaPaymentQuery.data?.payment.status === "succeeded"
                   ? <button className="confirm" onClick={() => {
                     const saleId = mpesaPaymentQuery.data?.payment.saleId;
                     if (saleId) completeMpesaSale(saleId);
                   }}>Continue to POS</button>
-                  : <button className="cancel" disabled={mpesaPaymentQuery.isFetching} onClick={() => void mpesaPaymentQuery.refetch()}>
-                    {mpesaPaymentQuery.isFetching ? "Checking…" : "Check payment status"}
-                  </button>}
+                  : <>
+                    <button className="cancel" disabled={mpesaPaymentQuery.isFetching} onClick={() => void mpesaPaymentQuery.refetch()}>
+                      {mpesaPaymentQuery.isFetching ? "Checking…" : "Check payment status"}
+                    </button>
+                    {mpesaPaymentMethod === "c2b_direct" && mpesaPaymentQuery.data?.payment.status === "pending" && <button className="cancel" disabled={cancelMpesaPayment.isPending} onClick={() => cancelMpesaPayment.mutate()}>
+                      {cancelMpesaPayment.isPending ? "Cancelling…" : "Cancel direct request"}
+                    </button>}
+                  </>}
             <button className="cancel" disabled={mpesaPaymentUnresolved} onClick={() => setMpesaDialogOpen(false)}>Close</button>
           </div>
         </section>

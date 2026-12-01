@@ -1612,10 +1612,37 @@ button.inventory-metric:hover, button.inventory-metric.selected { border-color: 
 .mpesa-payment-actions button:disabled { opacity: .55; cursor: not-allowed; }
 .bank-verification-amount { display: flex; justify-content: space-between; gap: 10px; color: #6f7e74; font-size: 10px; }
 .bank-verification-amount strong { color: #293a2f; }
+.mpesa-method-options button.selected { border-color: #17633a; background: #f2f8f3; box-shadow: inset 0 0 0 1px #17633a; }
+.mpesa-method-options button:disabled { opacity: .5; cursor: not-allowed; }
+.mpesa-setup-panel > p { margin: 0; color: #66766b; font-size: 12px; line-height: 1.6; }
+.mpesa-setup-panel .mpesa-config-error { color: #9a5d37; }
+.mpesa-dashboard-notice { margin-bottom: 14px; padding: 11px 13px; border: 1px solid #dfe6df; border-radius: 5px; background: #f7faf7; color: #506257; font-size: 11px; line-height: 1.5; }
+.mpesa-dashboard-notice.error { border-color: #efd2cc; background: #fff7f5; color: #a54f44; }
+.mpesa-payment-filters { display: grid; grid-template-columns: repeat(4, minmax(120px, 1fr)); gap: 12px; margin: 0 0 16px; }
+.mpesa-payment-filters label { display: grid; gap: 6px; color: #647269; font-size: 10px; font-weight: 700; }
+.mpesa-payment-filters input, .mpesa-payment-filters select { width: 100%; min-width: 0; height: 38px; border: 1px solid #dce5dd; border-radius: 5px; background: #fff; padding: 0 9px; color: #293a2f; font: inherit; font-size: 11px; }
+.mpesa-payment-table-wrap { overflow-x: auto; }
+.mpesa-payment-table { min-width: 880px; }
+.mpesa-payment-table td small { display: block; margin-top: 4px; color: #78867d; font-size: 10px; line-height: 1.4; }
+.mpesa-status-badge { display: inline-flex; border: 1px solid #dfe6df; border-radius: 20px; background: #f7faf7; padding: 4px 8px; color: #526357; font-size: 9px; font-weight: 700; white-space: nowrap; }
+.mpesa-status-badge.status-paid_pending_confirmation, .mpesa-status-badge.status-unmatched { border-color: #f0d7b6; background: #fff9f1; color: #8a653d; }
+.mpesa-status-badge.status-succeeded { border-color: #cfe5d3; background: #f2faf3; color: #3d7c4a; }
+.mpesa-status-badge.status-failed, .mpesa-status-badge.status-cancelled { border-color: #efd2cc; background: #fff7f5; color: #a54f44; }
+.mpesa-row-error { color: #a54f44 !important; overflow-wrap: anywhere; }
+.mpesa-row-action { min-height: 34px; padding: 0 10px; font-size: 10px; white-space: nowrap; }
+.mpesa-match-dialog { width: min(620px, calc(100vw - 32px)); }
+.mpesa-match-candidates { display: grid; gap: 8px; margin: 15px 0; }
+.mpesa-match-candidate { display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 1px solid #dfe7df; border-radius: 6px; padding: 11px; }
+.mpesa-match-candidate > div { display: grid; gap: 5px; }
+.mpesa-match-candidate strong { color: #293a2f; font-size: 12px; }
+.mpesa-match-candidate small { color: #718078; font-size: 10px; }
+.mpesa-match-candidate button { min-height: 36px; border: 0; border-radius: 4px; background: #17633a; padding: 0 12px; color: #fff; font-size: 10px; font-weight: 700; cursor: pointer; }
 
 @media (max-width: 560px) {
   .mpesa-payment-card { padding: 22px 18px; }
   .cash-confirm-overlay, .mpesa-modal-overlay { align-items: start; overflow-y: auto; }
+  .mpesa-payment-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mpesa-match-candidate { align-items: flex-start; flex-direction: column; }
 }
 
 .pos-page.pos-desktop {
