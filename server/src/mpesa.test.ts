@@ -21,6 +21,7 @@ describe("M-Pesa payment validation", () => {
       description: "Retail sale",
     };
     expect(mpesaPaymentRequestSchema.safeParse(request).success).toBe(true);
+    expect(mpesaPaymentRequestSchema.safeParse({ ...request, description: "Retail purchase" }).success).toBe(false);
     expect(mpesaPaymentRequestSchema.safeParse({ ...request, phone: "12345" }).success).toBe(false);
     expect(mpesaPaymentRequestSchema.safeParse({
       ...request,
@@ -36,6 +37,7 @@ describe("M-Pesa payment validation", () => {
     vi.stubEnv("MPESA_PASSKEY", "test-passkey");
     vi.stubEnv("MPESA_CALLBACK_URL", "http://localhost/api/mpesa/callback");
     expect(getMpesaAvailability().configured).toBe(false);
+    expect(getMpesaAvailability().reason).toContain("MPESA_CALLBACK_URL");
 
     vi.stubEnv("MPESA_CALLBACK_URL", "https://192.168.1.20/api/mpesa/callback");
     expect(getMpesaAvailability().configured).toBe(false);
@@ -48,6 +50,20 @@ describe("M-Pesa payment validation", () => {
       reason: null,
       requiresWholeShillings: true,
     });
+  });
+
+  it("reports missing setting names without exposing configured values", () => {
+    vi.stubEnv("MPESA_ENVIRONMENT", "sandbox");
+    vi.stubEnv("MPESA_CONSUMER_KEY", "");
+    vi.stubEnv("MPESA_CONSUMER_SECRET", "must-not-be-returned");
+    vi.stubEnv("MPESA_SHORTCODE", "123456");
+    vi.stubEnv("MPESA_PASSKEY", "test-passkey");
+    vi.stubEnv("MPESA_CALLBACK_URL", "https://api.example.com/api/mpesa/callback");
+
+    const availability = getMpesaAvailability();
+    expect(availability.configured).toBe(false);
+    expect(availability.reason).toContain("MPESA_CONSUMER_KEY");
+    expect(availability.reason).not.toContain("must-not-be-returned");
   });
 
   it("accepts Daraja STK callbacks with result metadata and rejects malformed result codes", () => {

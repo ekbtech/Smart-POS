@@ -3499,7 +3499,7 @@ function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id: numbe
   const [splitConfirmOpen, setSplitConfirmOpen] = useState(false);
   const [mpesaDialogOpen, setMpesaDialogOpen] = useState(false);
   const [mpesaPhone, setMpesaPhone] = useState("");
-  const [mpesaDescription, setMpesaDescription] = useState("Retail purchase");
+  const [mpesaDescription, setMpesaDescription] = useState("Retail sale");
   const [mpesaPaymentId, setMpesaPaymentId] = useState<string | null>(null);
   const [mpesaError, setMpesaError] = useState("");
   const [bankVerification, setBankVerification] = useState<{
@@ -3872,7 +3872,7 @@ function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id: numbe
       setBankVerification(null);
       setMpesaPaymentId(null);
       setMpesaPhone("");
-      setMpesaDescription("Retail purchase");
+      setMpesaDescription("Retail sale");
       setMpesaError("");
       mpesaIdempotencyRef.current = null;
       mpesaSaleHandledRef.current = null;
@@ -3945,7 +3945,7 @@ function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id: numbe
     setMpesaDialogOpen(false);
     setMpesaPaymentId(null);
     setMpesaPhone("");
-    setMpesaDescription("Retail purchase");
+    setMpesaDescription("Retail sale");
     setMpesaError("");
     mpesaIdempotencyRef.current = null;
     idempotencyRef.current = null;

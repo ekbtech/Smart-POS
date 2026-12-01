@@ -97,21 +97,10 @@ export function normalizeKenyanPhone(phone: string): string | null {
   return null;
 }
 
-function getMpesaConfig(): MpesaConfig | null {
-  const environment = process.env.MPESA_ENVIRONMENT;
-  const consumerKey = process.env.MPESA_CONSUMER_KEY?.trim();
-  const consumerSecret = process.env.MPESA_CONSUMER_SECRET?.trim();
-  const shortcode = process.env.MPESA_SHORTCODE?.trim();
-  const passkey = process.env.MPESA_PASSKEY?.trim();
-  const callbackValue = process.env.MPESA_CALLBACK_URL?.trim();
-  if (
-    (environment !== "sandbox" && environment !== "production")
-    || !consumerKey || !consumerSecret || !shortcode || !passkey || !callbackValue
-  ) return null;
-
+function getPublicCallbackUrl(value: string): URL | null {
   let callback: URL;
   try {
-    callback = new URL(callbackValue);
+    callback = new URL(value);
   } catch {
     return null;
   }
@@ -124,6 +113,21 @@ function getMpesaConfig(): MpesaConfig | null {
     || ["localhost", "local", "internal", "lan"].some((suffix) =>
       callbackHost === suffix || callbackHost.endsWith(`.${suffix}`))
     || !callback.pathname.endsWith("/api/mpesa/callback")
+  ) return null;
+  return callback;
+}
+
+function getMpesaConfig(): MpesaConfig | null {
+  const environment = process.env.MPESA_ENVIRONMENT;
+  const consumerKey = process.env.MPESA_CONSUMER_KEY?.trim();
+  const consumerSecret = process.env.MPESA_CONSUMER_SECRET?.trim();
+  const shortcode = process.env.MPESA_SHORTCODE?.trim();
+  const passkey = process.env.MPESA_PASSKEY?.trim();
+  const callbackValue = process.env.MPESA_CALLBACK_URL?.trim();
+  const callback = callbackValue ? getPublicCallbackUrl(callbackValue) : null;
+  if (
+    (environment !== "sandbox" && environment !== "production")
+    || !consumerKey || !consumerSecret || !shortcode || !passkey || !callback
   ) return null;
 
   return {
@@ -141,9 +145,32 @@ function getMpesaConfig(): MpesaConfig | null {
 }
 
 export function getMpesaAvailability() {
+  const config = getMpesaConfig();
+  if (config) return { configured: true, reason: null, requiresWholeShillings: true };
+
+  const missing: string[] = [];
+  const environment = process.env.MPESA_ENVIRONMENT;
+  if (environment !== "sandbox" && environment !== "production") {
+    missing.push('MPESA_ENVIRONMENT (set to "sandbox" or "production")');
+  }
+  const requiredSettings: Array<[string, string | undefined]> = [
+    ["MPESA_CONSUMER_KEY", process.env.MPESA_CONSUMER_KEY],
+    ["MPESA_CONSUMER_SECRET", process.env.MPESA_CONSUMER_SECRET],
+    ["MPESA_SHORTCODE", process.env.MPESA_SHORTCODE],
+    ["MPESA_PASSKEY", process.env.MPESA_PASSKEY],
+  ];
+  for (const [name, value] of requiredSettings) {
+    if (!value?.trim()) missing.push(name);
+  }
+  const callbackValue = process.env.MPESA_CALLBACK_URL?.trim();
+  if (!callbackValue) {
+    missing.push("MPESA_CALLBACK_URL");
+  } else if (!getPublicCallbackUrl(callbackValue)) {
+    missing.push("MPESA_CALLBACK_URL (must be a public HTTPS URL ending in /api/mpesa/callback)");
+  }
   return {
-    configured: getMpesaConfig() !== null,
-    reason: getMpesaConfig() ? null : "Daraja credentials and a public HTTPS callback URL are not configured.",
+    configured: false,
+    reason: `Missing or invalid server settings: ${missing.join(", ")}.`,
     requiresWholeShillings: true,
   };
 }
