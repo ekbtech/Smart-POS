@@ -197,3 +197,40 @@ export async function updateProduct(id: number, input: z.infer<typeof updateProd
     throw error;
   }
 }
+
+export async function deleteProduct(id: number, user: AuthUser) {
+  try {
+    return await withTransaction(async (connection) => {
+      const [products] = await connection.execute<Array<{
+        id: number; sku: string; name: string;
+      } & import("mysql2").RowDataPacket>>(
+        "SELECT id, sku, name FROM products WHERE id = ? FOR UPDATE",
+        [id],
+      );
+      if (!products[0]) throw new HttpError(404, "Product not found.");
+
+      const [inventory] = await connection.execute<Array<{
+        on_hand: string; reserved: string;
+      } & import("mysql2").RowDataPacket>>(
+        "SELECT on_hand, reserved FROM inventory WHERE product_id = ? FOR UPDATE",
+        [id],
+      );
+      if (inventory.some((row) => Number(row.on_hand) > 0 || Number(row.reserved) > 0)) {
+        throw new HttpError(409, "A product with on-hand or reserved stock cannot be deleted. Archive it instead.");
+      }
+
+      await connection.execute("DELETE FROM inventory WHERE product_id = ?", [id]);
+      await connection.execute("DELETE FROM products WHERE id = ?", [id]);
+      await connection.execute(
+        "INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details) VALUES (?, 'product.deleted', 'product', ?, ?)",
+        [user.id, String(id), JSON.stringify({ sku: products[0].sku, name: products[0].name })],
+      );
+      return { id, deleted: true };
+    });
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ER_ROW_IS_REFERENCED_2") {
+      throw new HttpError(409, "This product has transaction or stock history and cannot be deleted. Archive it instead.");
+    }
+    throw error;
+  }
+}

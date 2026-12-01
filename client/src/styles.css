@@ -1139,6 +1139,13 @@ button.inventory-metric:hover, button.inventory-metric.selected { border-color: 
 .business-partners-tabs a { padding: 10px 14px; border-bottom: 2px solid transparent; color: #78847b; font-size: 11px; text-decoration: none; }
 .business-partners-tabs a.active { border-bottom-color: #315d43; color: #315d43; font-weight: 700; }
 .settings-tabs { flex-wrap: wrap; margin-bottom: 16px; }
+.main-area.is-sticky-module-nav .settings-tabs,
+.main-area.is-sticky-module-nav .products-tabs {
+  position: sticky;
+  top: 65px;
+  z-index: 31;
+  background: var(--canvas);
+}
 .settings-tabs a { padding: 10px 14px; border-bottom: 2px solid transparent; color: #78847b; font-size: 11px; text-decoration: none; }
 .settings-tabs a.active { border-bottom-color: #315d43; color: #315d43; font-weight: 700; }
 .products-workspace { display: grid; align-content: start; gap: 14px; }
@@ -1477,6 +1484,9 @@ button.inventory-metric:hover, button.inventory-metric.selected { border-color: 
 .topbar .icon-button:focus-visible { background: rgba(255, 255, 255, .12); outline: none; }
 
 @media (max-width: 790px) {
+  .main-area.is-sticky-module-nav .topbar { position: sticky; top: 0; z-index: 32; }
+  .main-area.is-sticky-module-nav .settings-tabs,
+  .main-area.is-sticky-module-nav .products-tabs { top: 58px; }
   .topbar { height: 58px; gap: 7px; padding: 0 8px; }
   .topbar .sidebar-toggle { width: 36px; height: 36px; }
   .global-workspace-nav { height: 58px; gap: 2px; }

@@ -26,7 +26,7 @@ import {
   setStaffStatus, staffStatusSchema, updateRolePermissions, updateStaff, updateStaffSchema,
 } from "./staff.js";
 import {
-  inactiveProductImportSchema, productSchema, registerProduct, updateProduct, updateProductSchema,
+  deleteProduct, inactiveProductImportSchema, productSchema, registerProduct, updateProduct, updateProductSchema,
 } from "./products.js";
 import {
   fetchProductImage, lookupRegistrationBarcode, productBarcodeLookupSchema, productImageImportSchema,
@@ -895,6 +895,12 @@ app.patch("/api/products/:id", authenticate, requireModule("products"), requireR
   } catch (error) {
     next(error);
   }
+});
+
+app.delete("/api/products/:id", authenticate, requireModule("products"), requireRoles("admin", "manager", "inventory_manager"), (req, res, next) => {
+  const id = positiveId(req.params.id ?? "");
+  if (!id) { res.status(400).json({ error: "Invalid product ID." }); return; }
+  handleOperation(() => deleteProduct(id, req.user!), res, next);
 });
 
 app.put(

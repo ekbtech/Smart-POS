@@ -473,6 +473,9 @@ function AppShell({ user }: { user: User }) {
   }, []);
   useEffect(() => setMobileSidebarOpen(false), [location.pathname]);
   const isProducts = location.pathname.startsWith("/products");
+  const isStickyModuleNav = isProducts
+    || location.pathname === "/settings"
+    || location.pathname.startsWith("/settings/");
   const toggleSidebar = () => setMobileSidebarOpen((open) => !open);
   const pageLabels: Record<string, string> = {
     "/inventory": "Inventory", "/business-partners": "Business Partners",
@@ -501,7 +504,7 @@ function AppShell({ user }: { user: User }) {
           </button>
         </div>
       </aside>
-      <main className="main-area">
+      <main className={`main-area${isStickyModuleNav ? " is-sticky-module-nav" : ""}`}>
         <header className="topbar">
           <button
             type="button"
@@ -1162,6 +1165,18 @@ function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
     },
     onError: (error) => setFormError(getErrorMessage(error)),
   });
+  const deleteProduct = useMutation({
+    mutationFn: (id: number) => api.delete(`/products/${id}`),
+    onSuccess: () => {
+      setSuccess("Product permanently deleted.");
+      void query.invalidateQueries({ queryKey: ["products"] });
+      void query.invalidateQueries({ queryKey: ["inventory-summary"] });
+      void query.invalidateQueries({ queryKey: ["product-categories"] });
+      void query.invalidateQueries({ queryKey: ["dashboard"] });
+      void query.invalidateQueries({ queryKey: ["reports"] });
+    },
+    onError: (error) => setFormError(getErrorMessage(error)),
+  });
 
   const exportProducts = async () => {
     setFormError("");
@@ -1462,6 +1477,18 @@ function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
                 {canManage && <td className="row-actions">
                   <button className="small-action" onClick={() => navigate("/products/add", { state: { product } })}>Edit</button>
                   {product.isActive && stock <= 0 && <button className="small-action small-action-danger" onClick={() => archive.mutate(product.id)} disabled={archive.isPending}>Archive</button>}
+                  <button
+                    className="small-action small-action-danger"
+                    type="button"
+                    disabled={deleteProduct.isPending || stock > 0}
+                    title={stock > 0 ? "Products with stock cannot be deleted." : "Permanently delete this product."}
+                    onClick={() => {
+                      if (window.confirm(`Permanently delete ${product.name}? This cannot be undone. Products with transaction or stock history cannot be deleted; archive them instead.`)) {
+                        setFormError("");
+                        deleteProduct.mutate(product.id);
+                      }
+                    }}
+                  ><Trash2 size={12} /> Delete</button>
                 </td>}
               </tr>;
             })}</tbody>
