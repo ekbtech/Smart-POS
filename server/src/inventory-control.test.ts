@@ -7,9 +7,11 @@ import { updateProductSchema } from "./products.js";
 describe("inventory control validation", () => {
   it("accepts optional receipt batch details and rejects invalid expiry dates", () => {
     expect(receiveSchema.safeParse({
+      idempotencyKey: "receipt-1",
       items: [{ purchaseOrderItemId: 7, quantity: "3.500", batchCode: "MILK-241", expiryDate: "2027-02-28" }],
     }).success).toBe(true);
     expect(receiveSchema.safeParse({
+      idempotencyKey: "receipt-1",
       items: [{ purchaseOrderItemId: 7, quantity: "3.500", expiryDate: "2027-02-30" }],
     }).success).toBe(false);
   });

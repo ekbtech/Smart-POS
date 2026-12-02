@@ -49,6 +49,12 @@ import {
   listTransferBranches, receiveInventoryTransfer,
 } from "./operations.js";
 import {
+  approvePurchaseRequest, approvePurchaseRequestSchema, cancelPurchaseRequest, createPurchaseRequest,
+  createPurchaseRequestSchema, getPurchaseRequest, listPurchaseRequestCatalogue, listPurchaseRequestNotifications,
+  listPurchaseRequests, markPurchaseRequestNotificationRead, rejectPurchaseRequest, rejectPurchaseRequestSchema,
+  submitPurchaseRequest, updatePurchaseRequest, updatePurchaseRequestSchema,
+} from "./purchase-requests.js";
+import {
   acknowledgeRegistrationScannerScan, acknowledgeScannerScan, createRegistrationScannerPairing,
   createScannerPairing, disconnectPhoneScanner, exchangeScannerPairing, getScannerStatus,
   lookupPosBarcode, pollRegistrationScannerScans, pollScannerScans, reconnectScanner,
@@ -1216,9 +1222,99 @@ app.post("/api/suppliers", authenticate, requireModule("suppliers"), requireRole
   }
 });
 
+app.get("/api/purchase-requests/catalogue", authenticate, requireModule("purchases"), async (_req, res, next) => {
+  try {
+    res.json(await listPurchaseRequestCatalogue());
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/purchase-requests/notifications", authenticate, requireModule("purchases"), async (req, res, next) => {
+  try {
+    res.json({ notifications: await listPurchaseRequestNotifications(req.user!) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.patch("/api/purchase-requests/notifications/:id/read", authenticate, requireModule("purchases"), (req, res, next) => {
+  const id = positiveId(req.params.id ?? "");
+  if (!id) { res.status(400).json({ error: "Invalid purchase notification ID." }); return; }
+  handleOperation(() => markPurchaseRequestNotificationRead(id, req.user!), res, next);
+});
+
+app.get("/api/purchase-requests", authenticate, requireModule("purchases"), async (req, res, next) => {
+  try {
+    res.json({ requests: await listPurchaseRequests(req.user!) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/purchase-requests", authenticate, requireModule("purchases"), requireRoles("cashier"), (req, res, next) => {
+  try {
+    const input = createPurchaseRequestSchema.parse(req.body);
+    handleOperation(() => createPurchaseRequest(input, req.user!), res, next, 201);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/purchase-requests/:id/submit", authenticate, requireModule("purchases"), requireRoles("cashier"), (req, res, next) => {
+  const id = positiveId(req.params.id ?? "");
+  if (!id) { res.status(400).json({ error: "Invalid purchase request ID." }); return; }
+  handleOperation(() => submitPurchaseRequest(id, req.user!), res, next);
+});
+
+app.get("/api/purchase-requests/:id", authenticate, requireModule("purchases"), (req, res, next) => {
+  const id = positiveId(req.params.id ?? "");
+  if (!id) { res.status(400).json({ error: "Invalid purchase request ID." }); return; }
+  handleOperation(() => getPurchaseRequest(id, req.user!), res, next);
+});
+
+app.put("/api/purchase-requests/:id", authenticate, requireModule("purchases"), requireRoles("admin", "cashier"), (req, res, next) => {
+  const id = positiveId(req.params.id ?? "");
+  if (!id) { res.status(400).json({ error: "Invalid purchase request ID." }); return; }
+  try {
+    const input = updatePurchaseRequestSchema.parse(req.body);
+    handleOperation(() => updatePurchaseRequest(id, input, req.user!), res, next);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/purchase-requests/:id/approve", authenticate, requireModule("purchases"), requireRoles("admin"), (req, res, next) => {
+  const id = positiveId(req.params.id ?? "");
+  if (!id) { res.status(400).json({ error: "Invalid purchase request ID." }); return; }
+  try {
+    const input = approvePurchaseRequestSchema.parse(req.body);
+    handleOperation(() => approvePurchaseRequest(id, input, req.user!), res, next);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/purchase-requests/:id/reject", authenticate, requireModule("purchases"), requireRoles("admin"), (req, res, next) => {
+  const id = positiveId(req.params.id ?? "");
+  if (!id) { res.status(400).json({ error: "Invalid purchase request ID." }); return; }
+  try {
+    const input = rejectPurchaseRequestSchema.parse(req.body);
+    handleOperation(() => rejectPurchaseRequest(id, input, req.user!), res, next);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/purchase-requests/:id/cancel", authenticate, requireModule("purchases"), requireRoles("admin", "cashier"), (req, res, next) => {
+  const id = positiveId(req.params.id ?? "");
+  if (!id) { res.status(400).json({ error: "Invalid purchase request ID." }); return; }
+  handleOperation(() => cancelPurchaseRequest(id, req.user!), res, next);
+});
+
 app.get("/api/purchase-orders", authenticate, requireModule("purchases"), async (req, res, next) => {
   try {
-    const orders = await listPurchaseOrders(req.user!.branchId);
+    const orders = await listPurchaseOrders(req.user!.branchId, req.user!);
     res.json({ orders: orders.map((order) => ({
       id: order.id, orderNumber: order.order_number, status: order.status,
       supplier: order.supplier_name, createdAt: order.created_at.toISOString(),
@@ -1233,7 +1329,7 @@ app.get("/api/purchase-orders", authenticate, requireModule("purchases"), async 
 app.get("/api/purchase-orders/:id", authenticate, requireModule("purchases"), (req, res, next) => {
   const id = positiveId(req.params.id ?? "");
   if (!id) { res.status(400).json({ error: "Invalid purchase order ID." }); return; }
-  handleOperation(() => getPurchaseOrder(id, req.user!.branchId), res, next);
+  handleOperation(() => getPurchaseOrder(id, req.user!.branchId, req.user!), res, next);
 });
 
 app.post("/api/purchase-orders", authenticate, requireModule("purchases"), requireRoles("admin", "manager", "procurement_officer"), (req, res, next) => {
@@ -1251,7 +1347,7 @@ app.post("/api/purchase-orders/:id/approve", authenticate, requireModule("purcha
   handleOperation(() => approvePurchaseOrder(id, req.user!), res, next);
 });
 
-app.post("/api/purchase-orders/:id/receive", authenticate, requireModule("purchases"), requireRoles("admin", "manager", "procurement_officer", "inventory_manager"), (req, res, next) => {
+app.post("/api/purchase-orders/:id/receive", authenticate, requireModule("purchases"), requireModule("stock_receiving"), (req, res, next) => {
   const id = positiveId(req.params.id ?? "");
   if (!id) { res.status(400).json({ error: "Invalid purchase order ID." }); return; }
   try {

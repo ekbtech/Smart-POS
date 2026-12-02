@@ -136,6 +136,14 @@ export async function updateProduct(id: number, input: z.infer<typeof updateProd
           [id],
         );
         if (orders[0]) throw new HttpError(409, "A product on an open purchase order cannot be archived.");
+        const [requests] = await connection.execute<Array<{ id: number } & import("mysql2").RowDataPacket>>(
+          `SELECT pri.id FROM purchase_request_items pri
+           JOIN purchase_requests pr ON pr.id = pri.request_id
+           WHERE pri.product_id = ? AND pr.status IN ('draft', 'pending_approval', 'approved', 'ordered', 'partially_received')
+           LIMIT 1 FOR UPDATE`,
+          [id],
+        );
+        if (requests[0]) throw new HttpError(409, "A product on an open purchase request cannot be archived.");
       }
 
       let categoryId: number | undefined;
@@ -239,6 +247,15 @@ async function assertNoOpenProductWork(connection: PoolConnection, id: number): 
   );
   if (openOrders[0]) throw new HttpError(409, "Complete or cancel open purchase orders before deleting this product.");
 
+  const [openRequests] = await connection.execute<Array<{ id: number } & import("mysql2").RowDataPacket>>(
+    `SELECT pri.id FROM purchase_request_items pri
+     JOIN purchase_requests pr ON pr.id = pri.request_id
+     WHERE pri.product_id = ? AND pr.status IN ('draft', 'pending_approval', 'approved', 'ordered', 'partially_received')
+     LIMIT 1 FOR UPDATE`,
+    [id],
+  );
+  if (openRequests[0]) throw new HttpError(409, "Complete or cancel open purchase requests before deleting this product.");
+
   const [openTransfers] = await connection.execute<Array<{ id: number } & import("mysql2").RowDataPacket>>(
     `SELECT ti.id FROM inventory_transfer_items ti
      JOIN inventory_transfers t ON t.id = ti.transfer_id
@@ -277,8 +294,9 @@ async function hasProductHistory(connection: PoolConnection, id: number): Promis
        EXISTS(SELECT 1 FROM stock_take_items WHERE product_id = ?) OR
        EXISTS(SELECT 1 FROM inventory_transfer_items WHERE product_id = ?) OR
        EXISTS(SELECT 1 FROM refund_items WHERE product_id = ?) OR
+       EXISTS(SELECT 1 FROM purchase_request_items WHERE product_id = ?) OR
        EXISTS(SELECT 1 FROM product_price_history WHERE product_id = ?) AS has_history`,
-    Array.from({ length: 9 }, () => id),
+    Array.from({ length: 10 }, () => id),
   );
   return Boolean(rows[0]?.has_history);
 }

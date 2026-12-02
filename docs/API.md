@@ -211,7 +211,16 @@ Notifications, User Management, Price History, Backups, and Offline Sync are gro
 - `POST /purchase-orders` — create a draft; admin, manager, or procurement officer.
 - `GET /purchase-orders/:id`
 - `POST /purchase-orders/:id/approve` — admin or manager.
-- `POST /purchase-orders/:id/receive` — admin, manager, procurement officer, or inventory manager.
+- `POST /purchase-orders/:id/receive` — requires both `purchases` and configurable `stock_receiving` permission. Cashiers can receive only when granted that permission.
+- `GET /purchase-requests/catalogue` — supplier and active-product choices, including purchase prices and product tax rates.
+- `GET /purchase-requests` — administrators see all requests; other authorized users see their own.
+- `GET /purchase-requests/:id` — full request, line, decision, and total details; administrators or the submitting cashier.
+- `POST /purchase-requests` — cashier creates a draft or submits a request with multiple product lines. The server generates the request number and calculates subtotal, line discounts, product-rate tax, and total.
+- `POST /purchase-requests/:id/submit` — submit an owned draft for administrator approval.
+- `PUT /purchase-requests/:id` — cashier edits an owned draft; an administrator can edit pending requests and approved orders. Editing an approved request updates its linked order, records a before/after audit snapshot, and notifies the requester.
+- `POST /purchase-requests/:id/approve` and `POST /purchase-requests/:id/reject` — administrator-only decisions. Rejection requires a reason. Approval creates an official ordered purchase order without changing inventory.
+- `POST /purchase-requests/:id/cancel` — cancel an eligible owned draft/pending request, or an unreceived order as an administrator.
+- `GET /purchase-requests/notifications` and `PATCH /purchase-requests/notifications/:id/read` — read and acknowledge in-app purchase updates for the signed-in user.
 
 Create a draft order with:
 
@@ -227,10 +236,13 @@ An approved order can be received in partial deliveries:
 
 ```json
 {
+  "idempotencyKey": "a-unique-client-generated-receipt-key",
   "reference": "DELIVERY-001",
   "items": [{ "purchaseOrderItemId": 1, "quantity": "5" }]
 }
 ```
+
+Purchase-request discounts are per-line KES amounts, defaulting to zero. Tax rates are copied from each product's existing tax-rate field and applied to the line subtotal after discount; request totals are recalculated and persisted by the server. Configure cashier access to Purchasing and the separate Stock Receiving module under administrator User Management. Requests and decisions do not alter inventory. Inventory increases only on confirmed receiving; receipt submissions require a unique idempotency key and quantities cannot exceed locked outstanding order quantities. Receiving records goods-received notes/items, stock movements, and audit history. Migration `028_purchase_request_workflow.sql` adds the workflow schema and permission module.
 
 Only the quantity received is added to stock.
 

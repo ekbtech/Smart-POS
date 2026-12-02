@@ -14,7 +14,7 @@ export const staffRoles = [
   "accountant",
 ] as const;
 export const manageableModuleIds = new Set([
-  "dashboard", "pos", "sales", "products", "inventory", "purchases", "suppliers",
+  "dashboard", "pos", "sales", "products", "inventory", "purchases", "stock_receiving", "suppliers",
   "customers", "expenses", "shifts", "reports", "permissions",
   "branches", "sync_monitor", "backups", "price_history", "notifications", "receipts", "comparisons",
   "cashier_monitoring",

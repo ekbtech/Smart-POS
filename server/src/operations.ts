@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Decimal } from "decimal.js";
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { z } from "zod";
@@ -66,13 +66,19 @@ export const purchaseOrderSchema = z.object({
 }).strict();
 
 export const receiveSchema = z.object({
+  idempotencyKey: z.string().trim().min(1).max(80),
   reference: z.string().trim().max(80).optional(),
   items: z.array(z.object({
     purchaseOrderItemId: z.number().int().positive(),
     quantity,
     batchCode: z.string().trim().max(80).optional(),
     expiryDate: z.iso.date().nullable().optional(),
-  }).strict()).min(1).max(100),
+  }).strict()).min(1).max(100)
+    .superRefine((items, context) => {
+      if (new Set(items.map((item) => item.purchaseOrderItemId)).size !== items.length) {
+        context.addIssue({ code: "custom", message: "Each purchase order line may only be received once per receipt." });
+      }
+    }),
 }).strict();
 export const stockTakeSchema = z.object({
   title: z.string().trim().min(3).max(180),
@@ -845,7 +851,11 @@ export async function createSupplier(input: z.infer<typeof supplierSchema>, user
   });
 }
 
-export async function listPurchaseOrders(branchId: number) {
+export async function listPurchaseOrders(branchId: number, user: AuthUser) {
+  const requesterFilter = user.roles.includes("cashier") && !user.modules?.includes("stock_receiving")
+    ? "AND po.purchase_request_id IN (SELECT id FROM purchase_requests WHERE requested_by = ?)"
+    : "";
+  const parameters = user.roles.includes("cashier") ? [branchId, user.id] : [branchId];
   return query<Array<{
     id: number; order_number: string; status: string; supplier_name: string; created_at: Date;
     item_count: number; ordered_quantity: string; received_quantity: string;
@@ -855,20 +865,25 @@ export async function listPurchaseOrders(branchId: number) {
             COALESCE(SUM(poi.quantity_received), 0) AS received_quantity
      FROM purchase_orders po JOIN suppliers s ON s.id = po.supplier_id
      LEFT JOIN purchase_order_items poi ON poi.purchase_order_id = po.id
-     WHERE po.branch_id = ? GROUP BY po.id ORDER BY po.created_at DESC LIMIT 100`,
-    [branchId],
+     WHERE po.branch_id = ? ${requesterFilter}
+     GROUP BY po.id ORDER BY po.created_at DESC LIMIT 100`,
+    parameters,
   );
 }
 
-export async function getPurchaseOrder(id: number, branchId: number) {
+export async function getPurchaseOrder(id: number, branchId: number, user: AuthUser) {
+  const requesterFilter = user.roles.includes("cashier") && !user.modules?.includes("stock_receiving")
+    ? "AND po.purchase_request_id IN (SELECT id FROM purchase_requests WHERE requested_by = ?)"
+    : "";
+  const parameters = user.roles.includes("cashier") ? [id, branchId, user.id] : [id, branchId];
   const [orders, items] = await Promise.all([
     query<Array<{
       id: number; order_number: string; status: string; supplier_name: string; created_at: Date; notes: string | null;
     } & RowDataPacket>>(
       `SELECT po.id, po.order_number, po.status, s.name AS supplier_name, po.created_at, po.notes
        FROM purchase_orders po JOIN suppliers s ON s.id = po.supplier_id
-       WHERE po.id = ? AND po.branch_id = ? LIMIT 1`,
-      [id, branchId],
+      WHERE po.id = ? AND po.branch_id = ? ${requesterFilter} LIMIT 1`,
+      parameters,
     ),
     query<Array<{
       id: number; product_id: number; name: string; sku: string; quantity_ordered: string;
@@ -877,8 +892,8 @@ export async function getPurchaseOrder(id: number, branchId: number) {
       `SELECT poi.id, poi.product_id, p.name, p.sku, poi.quantity_ordered, poi.quantity_received, poi.unit_cost
        FROM purchase_order_items poi JOIN purchase_orders po ON po.id = poi.purchase_order_id
        JOIN products p ON p.id = poi.product_id
-       WHERE po.id = ? AND po.branch_id = ? ORDER BY p.name`,
-      [id, branchId],
+       WHERE po.id = ? AND po.branch_id = ? ${requesterFilter} ORDER BY p.name`,
+      parameters,
     ),
   ]);
   if (!orders[0]) throw new HttpError(404, "Purchase order not found.");
@@ -942,19 +957,62 @@ export async function receivePurchaseOrder(
   user: OperationUser,
 ) {
   return withTransaction(async (connection) => {
-    const [orders] = await connection.execute<Array<RowDataPacket & { id: number; status: string; branch_id: number }>>(
-      "SELECT id, status, branch_id FROM purchase_orders WHERE id = ? FOR UPDATE",
+    const [orderReferences] = await connection.execute<Array<RowDataPacket & { purchase_request_id: number | null }>>(
+      "SELECT purchase_request_id FROM purchase_orders WHERE id = ? LIMIT 1",
+      [orderId],
+    );
+    if (!orderReferences[0]) throw new HttpError(404, "Purchase order not found.");
+    let linkedRequest: { id: number; request_number: string; requested_by: number } | null = null;
+    if (orderReferences[0].purchase_request_id) {
+      const [requests] = await connection.execute<Array<RowDataPacket & {
+        id: number; request_number: string; requested_by: number;
+      }>>(
+        "SELECT id, request_number, requested_by FROM purchase_requests WHERE id = ? FOR UPDATE",
+        [orderReferences[0].purchase_request_id],
+      );
+      if (!requests[0]) throw new Error("The purchase request linked to this order could not be found.");
+      linkedRequest = requests[0];
+    }
+    const [orders] = await connection.execute<Array<RowDataPacket & {
+      id: number; status: string; branch_id: number; order_number: string; purchase_request_id: number | null;
+    }>>(
+      "SELECT id, status, branch_id, order_number, purchase_request_id FROM purchase_orders WHERE id = ? FOR UPDATE",
       [orderId],
     );
     const order = orders[0];
     if (!order || order.branch_id !== user.branchId) throw new HttpError(404, "Purchase order not found.");
+    const payloadHash = createHash("sha256").update(JSON.stringify({
+      reference: input.reference || null,
+      items: [...input.items]
+        .map((item) => ({
+          purchaseOrderItemId: item.purchaseOrderItemId,
+          quantity: new Decimal(item.quantity).toFixed(3),
+          batchCode: item.batchCode || null,
+          expiryDate: item.expiryDate || null,
+        }))
+        .sort((left, right) => left.purchaseOrderItemId - right.purchaseOrderItemId),
+    })).digest("hex");
+    const [existingReceipts] = await connection.execute<Array<RowDataPacket & {
+      id: number; reference: string | null; payload_hash: string | null;
+    }>>(
+      "SELECT id, reference, payload_hash FROM goods_received_notes WHERE purchase_order_id = ? AND idempotency_key = ? LIMIT 1",
+      [orderId, input.idempotencyKey],
+    );
+    if (existingReceipts[0]) {
+      if (existingReceipts[0].payload_hash !== payloadHash) {
+        throw new HttpError(409, "This receiving submission key was already used with different details.");
+      }
+      return { id: existingReceipts[0].id, reference: existingReceipts[0].reference, orderStatus: order.status };
+    }
     if (!["ordered", "partially_received"].includes(order.status)) {
       throw new HttpError(409, "Only approved purchase orders can receive goods.");
     }
     const grnNumber = input.reference || `GRN-${randomUUID().slice(0, 8).toUpperCase()}`;
     const [result] = await connection.execute(
-      "INSERT INTO goods_received_notes (purchase_order_id, received_by, reference) VALUES (?, ?, ?)",
-      [orderId, user.id, grnNumber],
+      `INSERT INTO goods_received_notes
+         (purchase_order_id, received_by, reference, idempotency_key, payload_hash)
+       VALUES (?, ?, ?, ?, ?)`,
+      [orderId, user.id, grnNumber, input.idempotencyKey, payloadHash],
     );
     const grnId = (result as { insertId: number }).insertId;
     let remainingItems = 0;
@@ -1022,8 +1080,36 @@ export async function receivePurchaseOrder(
       [orderId],
     );
     remainingItems = Number(incompleteRows[0]?.count ?? 0);
-    const nextStatus = remainingItems === 0 ? "received" : "partially_received";
+    const nextStatus = remainingItems === 0 ? "fully_received" : "partially_received";
     await connection.execute("UPDATE purchase_orders SET status = ? WHERE id = ?", [nextStatus, orderId]);
+    if (linkedRequest) {
+      const requestStatus = remainingItems === 0 ? "fully_received" : "partially_received";
+      await connection.execute("UPDATE purchase_requests SET status = ? WHERE id = ?", [requestStatus, linkedRequest.id]);
+      await connection.execute(
+        `INSERT INTO purchase_request_notifications (recipient_user_id, request_id, event_type, message)
+         VALUES (?, ?, 'received', ?)`,
+        [linkedRequest.requested_by, linkedRequest.id, `${order.order_number} for request ${linkedRequest.request_number} has a new goods receipt.`],
+      );
+      await connection.execute(
+        `INSERT INTO purchase_audit_logs
+           (request_id, purchase_order_id, goods_received_note_id, actor_id, action, details)
+         VALUES (?, ?, ?, ?, 'goods_received', ?)`,
+        [linkedRequest.id, orderId, grnId, user.id, JSON.stringify({
+          reference: grnNumber, orderStatus: nextStatus,
+          items: input.items.map((item) => ({ purchaseOrderItemId: item.purchaseOrderItemId, quantity: item.quantity })),
+        })],
+      );
+    } else {
+      await connection.execute(
+        `INSERT INTO purchase_audit_logs
+           (purchase_order_id, goods_received_note_id, actor_id, action, details)
+         VALUES (?, ?, ?, 'goods_received', ?)`,
+        [orderId, grnId, user.id, JSON.stringify({
+          reference: grnNumber, orderStatus: nextStatus,
+          items: input.items.map((item) => ({ purchaseOrderItemId: item.purchaseOrderItemId, quantity: item.quantity })),
+        })],
+      );
+    }
     await writeAudit(connection, user.id, "purchase_order.received", "purchase_order", orderId, { grnNumber, status: nextStatus });
     return { id: grnId, reference: grnNumber, orderStatus: nextStatus };
   });

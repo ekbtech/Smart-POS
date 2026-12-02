@@ -18,7 +18,19 @@ describe("purchase and stock workflows", () => {
 
   it("requires a positive received quantity", () => {
     expect(receiveSchema.safeParse({
+      idempotencyKey: "receipt-1",
       items: [{ purchaseOrderItemId: 2, quantity: "0" }],
+    }).success).toBe(false);
+    expect(receiveSchema.safeParse({
+      idempotencyKey: "receipt-1",
+      items: [{ purchaseOrderItemId: 2, quantity: "1.250" }],
+    }).success).toBe(true);
+    expect(receiveSchema.safeParse({
+      idempotencyKey: "receipt-1",
+      items: [
+        { purchaseOrderItemId: 2, quantity: "1" },
+        { purchaseOrderItemId: 2, quantity: "1" },
+      ],
     }).success).toBe(false);
   });
 });
