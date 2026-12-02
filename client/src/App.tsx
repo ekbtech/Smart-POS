@@ -222,12 +222,6 @@ const purchasingNavigationItems = [
 function WorkspaceNavigation({
   user, className, linkClassName, id, showShortcuts = false, onNavigate,
 }: { user: User; className: string; linkClassName: string; id?: string; showShortcuts?: boolean; onNavigate?: () => void }) {
-  const location = useLocation();
-  const [purchasingExpanded, setPurchasingExpanded] = useState(() => location.pathname.startsWith("/purchases"));
-  const isSidebar = className === "nav-list";
-  useEffect(() => {
-    if (location.pathname.startsWith("/purchases")) setPurchasingExpanded(true);
-  }, [location.pathname]);
   return (
     <nav className={className} id={id} aria-label="Workspace navigation">
       {workspaceNavigationItems.map((item) => {
@@ -241,31 +235,6 @@ function WorkspaceNavigation({
        if (!hasModuleAccess
          || (item.module === "cashier_monitoring" && !user.roles.some((role) => ["admin", "manager"].includes(role)))
          || (item.module === "sales" && !hasTransactionHistoryAccess(user))) return null;
-       if (item.module === "purchases") {
-         return <div className="purchasing-nav-group" key={item.module}>
-           <button
-             type="button"
-             className={`${linkClassName} purchasing-nav-parent${location.pathname.startsWith("/purchases") ? " active" : ""}`}
-             aria-expanded={purchasingExpanded}
-             aria-controls={`purchasing-submenu-${isSidebar ? "sidebar" : "topbar"}`}
-             onClick={() => setPurchasingExpanded((expanded) => !expanded)}
-           >
-             {item.icon}<span>{item.label}</span><ChevronDown className={`purchasing-nav-chevron${purchasingExpanded ? " expanded" : ""}`} size={15} aria-hidden="true" />
-           </button>
-           {purchasingExpanded && <div
-             className={`purchasing-submenu${isSidebar ? "" : " purchasing-submenu-dropdown"}`}
-             id={`purchasing-submenu-${isSidebar ? "sidebar" : "topbar"}`}
-           >
-             {purchasingNavigationItems.filter((section) => section.route !== "/purchases/manual-order"
-               || canCreateManualPurchaseOrder(user)).map((section) => <NavLink
-               key={section.route}
-               to={section.route}
-               onClick={onNavigate}
-               className={({ isActive }) => `purchasing-submenu-item${isActive ? " active" : ""}`}
-             >{section.label}</NavLink>)}
-           </div>}
-         </div>;
-       }
        return <NavLink
          key={item.module}
          to={item.route}
@@ -533,7 +502,7 @@ function AuthenticatedApp() {
           <Route path="list" element={<ProductsPage user={me.data} mode="list" />} />
         </Route>
         <Route path="/inventory" element={<PermissionRoute module="inventory" user={me.data}><InventoryPage user={me.data} /></PermissionRoute>} />
-        <Route path="/purchases" element={<PermissionRoute module="purchases" user={me.data}><PurchasingLayout /></PermissionRoute>}>
+        <Route path="/purchases" element={<PermissionRoute module="purchases" user={me.data}><PurchasingLayout user={me.data} /></PermissionRoute>}>
           <Route index element={<Navigate to="approvals" replace />} />
           <Route path="approvals" element={<PurchasesPage user={me.data} view="approvals" />} />
           <Route path="notifications" element={<PurchasesPage user={me.data} view="notifications" />} />
@@ -630,8 +599,18 @@ function canManageProducts(user: User): boolean {
   return user.roles.some((role) => ["admin", "manager", "inventory_manager"].includes(role));
 }
 
-function PurchasingLayout() {
-  return <Outlet />;
+function PurchasingLayout({ user }: { user: User }) {
+  return (
+    <div className="purchasing-workspace">
+      <nav className="staff-tabs products-tabs purchasing-tabs" aria-label="Purchasing sections">
+        {purchasingNavigationItems.filter((section) => section.route !== "/purchases/manual-order"
+          || canCreateManualPurchaseOrder(user)).map((section) => (
+          <NavLink key={section.route} to={section.route} end>{section.label}</NavLink>
+        ))}
+      </nav>
+      <Outlet />
+    </div>
+  );
 }
 
 function BusinessPartnersLayout({ user }: { user: User }) {
@@ -775,6 +754,7 @@ function AppShell({ user }: { user: User }) {
   useEffect(() => setMobileSidebarOpen(false), [location.pathname]);
   const isProducts = location.pathname.startsWith("/products");
   const isStickyModuleNav = isProducts
+    || location.pathname.startsWith("/purchases")
     || location.pathname === "/settings"
     || location.pathname.startsWith("/settings/");
   const toggleSidebar = () => setMobileSidebarOpen((open) => !open);

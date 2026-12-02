@@ -123,23 +123,6 @@ a { color: inherit; text-decoration: none; }
 .nav-products-submenu { display: grid; gap: 3px; margin: 3px 0 5px 20px; padding-left: 8px; border-left: 1px solid var(--pos-border); }
 .nav-products-submenu .nav-products-subitem { height: 36px; gap: 8px; padding: 0 9px; font-size: 11px; }
 .nav-products-submenu .nav-products-subitem.active { color: var(--pos-primary-dark); background: var(--pos-primary-soft); font-weight: 700; }
-.purchasing-nav-group { width: 100%; }
-.global-workspace-nav .purchasing-nav-group { position: relative; width: auto; height: 65px; display: flex; align-items: center; }
-.global-workspace-nav .purchasing-nav-parent { width: auto; border: 0; background: transparent; cursor: pointer; }
-.global-workspace-nav .purchasing-nav-parent .purchasing-nav-chevron { margin-left: 0; }
-.purchasing-nav-chevron { margin-left: auto; transition: transform .16s ease; }
-.purchasing-nav-chevron.expanded { transform: rotate(180deg); }
-.purchasing-submenu { display: grid; gap: 3px; margin: 3px 0 5px 20px; padding-left: 8px; border-left: 1px solid var(--pos-border); }
-.purchasing-submenu-item { min-height: 36px; display: flex; align-items: center; padding: 0 9px; border-radius: 6px; color: #727d74; font-size: 11px; text-decoration: none; }
-.purchasing-submenu-item:hover, .purchasing-submenu-item:focus-visible { color: var(--green-dark); background: var(--pos-primary-pale); outline: none; }
-.purchasing-submenu-item.active { color: var(--pos-primary-dark); background: var(--pos-primary-soft); font-weight: 700; }
-.global-workspace-nav .purchasing-submenu-dropdown { position: absolute; z-index: 45; top: 57px; left: 0; width: 220px; margin: 0; padding: 6px; border: 1px solid var(--pos-border); border-radius: 7px; background: #fff; box-shadow: 0 12px 28px rgba(23,63,43,.16); }
-.global-workspace-nav .purchasing-submenu-dropdown .purchasing-submenu-item { min-height: 38px; justify-content: flex-start; color: #536158; }
-.global-workspace-nav .purchasing-submenu-dropdown .purchasing-submenu-item:hover,
-.global-workspace-nav .purchasing-submenu-dropdown .purchasing-submenu-item:focus-visible,
-.global-workspace-nav .purchasing-submenu-dropdown .purchasing-submenu-item.active { color: var(--pos-primary-dark); background: var(--pos-primary-soft); }
-.global-workspace-nav .purchasing-submenu-dropdown .purchasing-submenu-item:hover,
-.global-workspace-nav .purchasing-submenu-dropdown .purchasing-submenu-item:focus-visible { box-shadow: none; }
 .nav-shortcut { margin-left: auto; color: #a4aca5; border: 1px solid #e5e9e4; border-radius: 4px; padding: 2px 5px; font-size: 9px; }
 .nav-disabled { cursor: not-allowed; opacity: .7; }
 .soon-tag { margin-left: auto; font-size: 8px; color: #97a198; font-weight: 700; letter-spacing: .5px; }
@@ -1210,6 +1193,7 @@ button.inventory-metric:hover, button.inventory-metric.selected { border-color: 
 .products-tabs { margin: 0; }
 .products-tabs a { padding: 10px 14px; border-bottom: 2px solid transparent; color: #78847b; font-size: 11px; text-decoration: none; }
 .products-tabs a.active { border-bottom-color: var(--pos-primary); color: var(--pos-primary-dark); font-weight: 700; }
+.purchasing-workspace { display: grid; align-content: start; gap: 14px; }
 .user-management-form .panel-heading h2, .role-management-panel .products-toolbar h2 { margin: 4px 0 0; color: #2c3b30; font: 500 21px Georgia, serif; }
 .user-management-form .staff-form { grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; }
 .user-management-form .staff-form > label { display: grid; gap: 6px; color: #506055; font-size: 10px; font-weight: 650; }
@@ -1551,9 +1535,7 @@ button.inventory-metric:hover, button.inventory-metric.selected { border-color: 
   .global-workspace-nav-link { height: 36px; gap: 5px; padding: 0 7px; }
   .global-workspace-nav-link span { display: none; }
   .global-workspace-nav .workspace-products-nav { height: 58px; }
-  .global-workspace-nav .purchasing-nav-group { height: 58px; }
   .global-workspace-nav .nav-products-submenu { top: 52px; }
-  .global-workspace-nav .purchasing-submenu-dropdown { top: 52px; }
   .global-workspace-nav .nav-products-subitem span { display: inline; }
   .topbar-actions { gap: 6px; }
   .global-workspace-title,
