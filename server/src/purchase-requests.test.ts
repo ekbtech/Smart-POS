@@ -12,8 +12,8 @@ vi.mock("./db.js", () => ({
 }));
 
 import {
-  approvePurchaseRequest, calculatePurchaseRequestTotals, createPurchaseRequest,
-  createPurchaseRequestSchema, rejectPurchaseRequestSchema,
+  approvePurchaseRequest, calculatePurchaseRequestTotals, createManualDraftOrder,
+  createManualDraftOrderSchema, createPurchaseRequest, createPurchaseRequestSchema, rejectPurchaseRequestSchema,
 } from "./purchase-requests.js";
 
 const cashier: AuthUser = {
@@ -50,6 +50,9 @@ describe("purchase request calculations", () => {
       supplierId: 4, items: [validLine, validLine],
     }).success).toBe(false);
     expect(rejectPurchaseRequestSchema.safeParse({ reason: " " }).success).toBe(false);
+    expect(createManualDraftOrderSchema.safeParse({
+      items: [{ productId: 12, quantity: "1", unitCost: "0" }],
+    }).success).toBe(false);
   });
 });
 
@@ -65,14 +68,17 @@ describe("purchase request persistence", () => {
       if (sql.startsWith("INSERT INTO purchase_requests")) return [{ insertId: 31 }, []];
       if (sql.startsWith("INSERT INTO purchase_orders")) return [{ insertId: 91 }, []];
       if (sql.startsWith("SELECT order_number FROM purchase_orders")) return [[{ order_number: "PO-20261202-ABC12345" }], []];
-      if (sql.startsWith("SELECT id, request_number, branch_id, supplier_id, requested_by, status, notes")) {
+      if (sql.startsWith("SELECT id, request_number, request_type, branch_id, supplier_id")) {
         return [[{
-          id: 31, request_number: "PR-20261202-ABC12345", branch_id: 3, supplier_id: 4,
+          id: 31, request_number: "PR-20261202-ABC12345", request_type: "purchase_request", branch_id: 3, supplier_id: 4,
           requested_by: 8, status: "pending_approval", notes: "Urgent",
         }], []];
       }
       if (sql.startsWith("SELECT product_id, requested_quantity, unit_cost")) {
         return [[{ product_id: 12, requested_quantity: "2.000", unit_cost: "10.00" }], []];
+      }
+      if (sql.startsWith("SELECT id, order_number, status FROM purchase_orders WHERE purchase_request_id")) {
+        return [[{ id: 91, order_number: "PO-20261202-ABC12345", status: "pending_approval" }], []];
       }
       return [{ affectedRows: 1 }, []];
     });
@@ -102,13 +108,64 @@ describe("purchase request persistence", () => {
     expect(executeMock.mock.calls.some(([sql]) => String(sql).includes("purchase_request_notifications"))).toBe(true);
   });
 
+  it("creates an optional-supplier manual order in the approval queue without changing stock", async () => {
+    const result = await createManualDraftOrder({
+      supplierId: null,
+      items: [{ productId: 12, quantity: "2", unitCost: "10.00" }],
+    }, cashier);
+
+    expect(result).toMatchObject({
+      purchaseOrderId: 91, status: "pending_approval", subtotal: "20.00", tax: "0.00", total: "20.00",
+    });
+    expect(executeMock.mock.calls.some(([sql, params]) =>
+      String(sql).startsWith("INSERT INTO purchase_orders")
+        && String(sql).includes("'pending_approval'")
+        && Array.isArray(params) && params.includes(null),
+    )).toBe(true);
+    expect(executeMock.mock.calls.some(([sql]) => /inventory|stock_movements/i.test(String(sql)))).toBe(false);
+    expect(executeMock.mock.calls.some(([sql]) => String(sql).includes("purchase_request_notifications"))).toBe(true);
+  });
+
   it("creates an official order on administrator approval without receiving stock", async () => {
     await expect(approvePurchaseRequest(31, { comments: "Approved" }, admin)).resolves.toMatchObject({
-      id: 31, status: "ordered", purchaseOrderId: 91, orderNumber: "PO-20261202-ABC12345",
+      id: 31, status: "ordered", purchaseOrderId: 91,
     });
+    expect(executeMock.mock.calls.find(([sql]) => String(sql).startsWith("INSERT INTO purchase_orders"))?.[1])
+      .toEqual(expect.arrayContaining([expect.stringMatching(/^PO-\d{8}-[A-F0-9]{8}$/)]));
     expect(executeMock.mock.calls.some(([sql]) => String(sql).includes("INSERT INTO purchase_orders"))).toBe(true);
     expect(executeMock.mock.calls.some(([sql]) => String(sql).includes("INSERT INTO purchase_order_items"))).toBe(true);
     expect(executeMock.mock.calls.some(([sql]) => String(sql).includes("purchase_approvals"))).toBe(true);
     expect(executeMock.mock.calls.some(([sql]) => /inventory|stock_movements/i.test(String(sql)))).toBe(false);
+  });
+
+  it("approves a submitted manual order without replacing its pending order record", async () => {
+    executeMock.mockImplementation(async (sql: string) => {
+      if (sql.startsWith("SELECT id, request_number, request_type, branch_id, supplier_id")) {
+        return [[{
+          id: 31, request_number: "PO-20261202-ABC12345", request_type: "manual_order", branch_id: 3,
+          supplier_id: null, requested_by: 8, status: "pending_approval", notes: null,
+        }], []];
+      }
+      if (sql.startsWith("SELECT product_id, requested_quantity, unit_cost")) {
+        return [[{ product_id: 12, requested_quantity: "2.000", unit_cost: "10.00" }], []];
+      }
+      if (sql.startsWith("SELECT id, order_number, status FROM purchase_orders WHERE purchase_request_id")) {
+        return [[{ id: 91, order_number: "PO-20261202-ABC12345", status: "pending_approval" }], []];
+      }
+      return [{ affectedRows: 1 }, []];
+    });
+
+    await expect(approvePurchaseRequest(31, {}, admin)).resolves.toMatchObject({
+      id: 31, status: "approved", purchaseOrderId: 91, orderNumber: "PO-20261202-ABC12345",
+    });
+    expect(executeMock.mock.calls.some(([sql]) => String(sql).includes("UPDATE purchase_orders SET status = 'approved'"))).toBe(true);
+    expect(executeMock.mock.calls.some(([sql]) => String(sql).startsWith("INSERT INTO purchase_orders"))).toBe(false);
+  });
+
+  it("prevents administrators from approving their own submissions", async () => {
+    await expect(approvePurchaseRequest(31, {}, {
+      ...admin, id: 8,
+    })).rejects.toMatchObject({ status: 403 });
+    expect(executeMock.mock.calls.some(([sql]) => /^\s*(INSERT|UPDATE|DELETE)\b/i.test(String(sql)))).toBe(false);
   });
 });

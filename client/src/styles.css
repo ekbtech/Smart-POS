@@ -123,6 +123,23 @@ a { color: inherit; text-decoration: none; }
 .nav-products-submenu { display: grid; gap: 3px; margin: 3px 0 5px 20px; padding-left: 8px; border-left: 1px solid var(--pos-border); }
 .nav-products-submenu .nav-products-subitem { height: 36px; gap: 8px; padding: 0 9px; font-size: 11px; }
 .nav-products-submenu .nav-products-subitem.active { color: var(--pos-primary-dark); background: var(--pos-primary-soft); font-weight: 700; }
+.purchasing-nav-group { width: 100%; }
+.global-workspace-nav .purchasing-nav-group { position: relative; width: auto; height: 65px; display: flex; align-items: center; }
+.global-workspace-nav .purchasing-nav-parent { width: auto; border: 0; background: transparent; cursor: pointer; }
+.global-workspace-nav .purchasing-nav-parent .purchasing-nav-chevron { margin-left: 0; }
+.purchasing-nav-chevron { margin-left: auto; transition: transform .16s ease; }
+.purchasing-nav-chevron.expanded { transform: rotate(180deg); }
+.purchasing-submenu { display: grid; gap: 3px; margin: 3px 0 5px 20px; padding-left: 8px; border-left: 1px solid var(--pos-border); }
+.purchasing-submenu-item { min-height: 36px; display: flex; align-items: center; padding: 0 9px; border-radius: 6px; color: #727d74; font-size: 11px; text-decoration: none; }
+.purchasing-submenu-item:hover, .purchasing-submenu-item:focus-visible { color: var(--green-dark); background: var(--pos-primary-pale); outline: none; }
+.purchasing-submenu-item.active { color: var(--pos-primary-dark); background: var(--pos-primary-soft); font-weight: 700; }
+.global-workspace-nav .purchasing-submenu-dropdown { position: absolute; z-index: 45; top: 57px; left: 0; width: 220px; margin: 0; padding: 6px; border: 1px solid var(--pos-border); border-radius: 7px; background: #fff; box-shadow: 0 12px 28px rgba(23,63,43,.16); }
+.global-workspace-nav .purchasing-submenu-dropdown .purchasing-submenu-item { min-height: 38px; justify-content: flex-start; color: #536158; }
+.global-workspace-nav .purchasing-submenu-dropdown .purchasing-submenu-item:hover,
+.global-workspace-nav .purchasing-submenu-dropdown .purchasing-submenu-item:focus-visible,
+.global-workspace-nav .purchasing-submenu-dropdown .purchasing-submenu-item.active { color: var(--pos-primary-dark); background: var(--pos-primary-soft); }
+.global-workspace-nav .purchasing-submenu-dropdown .purchasing-submenu-item:hover,
+.global-workspace-nav .purchasing-submenu-dropdown .purchasing-submenu-item:focus-visible { box-shadow: none; }
 .nav-shortcut { margin-left: auto; color: #a4aca5; border: 1px solid #e5e9e4; border-radius: 4px; padding: 2px 5px; font-size: 9px; }
 .nav-disabled { cursor: not-allowed; opacity: .7; }
 .soon-tag { margin-left: auto; font-size: 8px; color: #97a198; font-weight: 700; letter-spacing: .5px; }
@@ -732,6 +749,7 @@ a { color: inherit; text-decoration: none; }
 .operations-page .operation-table-panel .panel-heading { padding: 0 0 13px; }
 .operation-form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; align-items: end; }
 .operation-form > label, .inline-form > label, .return-reason { min-width: 0; display: grid; gap: 6px; color: #667269; font-size: 9px; font-weight: 650; }
+.manual-order-entry > label { min-width: 0; display: grid; gap: 6px; color: #667269; font-size: 9px; font-weight: 650; }
 .operation-form input, .operation-form select, .inline-form input, .return-form input {
   width: 100%; min-width: 0; height: 37px; padding: 0 10px; border: 1px solid #e7ebe6; border-radius: 5px;
   outline: 0; background: #fff; color: #465249; font: 400 10px "DM Sans", sans-serif;
@@ -743,6 +761,12 @@ a { color: inherit; text-decoration: none; }
 .transfer-form-actions { grid-column: 1 / -1; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .operation-note { margin: 0; color: #78847a; font-size: 10px; line-height: 1.6; }
 .operation-form-panel > .product-table-wrap { margin-top: 18px; }
+.manual-order-entry { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 2fr) minmax(120px, 1fr) minmax(130px, 1fr) auto; gap: 12px; align-items: end; }
+.manual-order-table { grid-column: 1 / -1; width: 100%; }
+.manual-order-table .product-table { min-width: 720px; }
+.manual-order-table tfoot th { padding-top: 12px; border-top: 1px solid var(--line); font-weight: 700; }
+.purchase-receipt-history { margin-top: 20px; }
+.purchase-receipt-history h3 { margin: 0 0 10px; color: #48554a; font-size: 12px; }
 .supplier-form { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .operation-table-panel .product-table { min-width: 690px; }
 .operation-table-panel .product-table th { padding: 0 10px; }
@@ -779,6 +803,7 @@ a { color: inherit; text-decoration: none; }
 .shift-open-button:disabled { opacity: .55; }
 @media (max-width: 1000px) {
   .operation-form, .supplier-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .manual-order-entry { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 790px) {
   .sidebar { height: 62px; justify-content: flex-start; gap: 12px; overflow: hidden; }
@@ -795,6 +820,7 @@ a { color: inherit; text-decoration: none; }
   .operations-page { gap: 11px; }
   .operations-page .panel { padding: 15px 12px; }
   .operation-form, .supplier-form { grid-template-columns: 1fr; gap: 10px; }
+  .manual-order-entry { grid-template-columns: 1fr; gap: 10px; }
   .operation-form > .button { width: 100%; }
   .transfer-form-line { grid-template-columns: 1fr; gap: 10px; }
   .transfer-form-actions { align-items: stretch; flex-direction: column; }
@@ -1493,7 +1519,9 @@ button.inventory-metric:hover, button.inventory-metric.selected { border-color: 
   .global-workspace-nav-link { height: 36px; gap: 5px; padding: 0 7px; }
   .global-workspace-nav-link span { display: none; }
   .global-workspace-nav .workspace-products-nav { height: 58px; }
+  .global-workspace-nav .purchasing-nav-group { height: 58px; }
   .global-workspace-nav .nav-products-submenu { top: 52px; }
+  .global-workspace-nav .purchasing-submenu-dropdown { top: 52px; }
   .global-workspace-nav .nav-products-subitem span { display: inline; }
   .topbar-actions { gap: 6px; }
   .global-workspace-title,

@@ -857,13 +857,15 @@ export async function listPurchaseOrders(branchId: number, user: AuthUser) {
     : "";
   const parameters = user.roles.includes("cashier") ? [branchId, user.id] : [branchId];
   return query<Array<{
-    id: number; order_number: string; status: string; supplier_name: string; created_at: Date;
-    item_count: number; ordered_quantity: string; received_quantity: string;
+    id: number; order_number: string; status: string; supplier_name: string | null; created_by_name: string;
+    created_at: Date; item_count: number; ordered_quantity: string; received_quantity: string; total_amount: string;
   } & RowDataPacket>>(
-    `SELECT po.id, po.order_number, po.status, s.name AS supplier_name, po.created_at,
+    `SELECT po.id, po.order_number, po.status, s.name AS supplier_name, creator.name AS created_by_name, po.created_at,
             COUNT(poi.id) AS item_count, COALESCE(SUM(poi.quantity_ordered), 0) AS ordered_quantity,
-            COALESCE(SUM(poi.quantity_received), 0) AS received_quantity
-     FROM purchase_orders po JOIN suppliers s ON s.id = po.supplier_id
+            COALESCE(SUM(poi.quantity_received), 0) AS received_quantity,
+            COALESCE(SUM(poi.quantity_ordered * poi.unit_cost), 0) AS total_amount
+     FROM purchase_orders po LEFT JOIN suppliers s ON s.id = po.supplier_id
+     JOIN users creator ON creator.id = po.created_by
      LEFT JOIN purchase_order_items poi ON poi.purchase_order_id = po.id
      WHERE po.branch_id = ? ${requesterFilter}
      GROUP BY po.id ORDER BY po.created_at DESC LIMIT 100`,
@@ -876,12 +878,15 @@ export async function getPurchaseOrder(id: number, branchId: number, user: AuthU
     ? "AND po.purchase_request_id IN (SELECT id FROM purchase_requests WHERE requested_by = ?)"
     : "";
   const parameters = user.roles.includes("cashier") ? [id, branchId, user.id] : [id, branchId];
-  const [orders, items] = await Promise.all([
+  const [orders, items, receiptRows] = await Promise.all([
     query<Array<{
-      id: number; order_number: string; status: string; supplier_name: string; created_at: Date; notes: string | null;
+      id: number; order_number: string; status: string; supplier_name: string | null; created_by_name: string;
+      created_at: Date; notes: string | null;
     } & RowDataPacket>>(
-      `SELECT po.id, po.order_number, po.status, s.name AS supplier_name, po.created_at, po.notes
-       FROM purchase_orders po JOIN suppliers s ON s.id = po.supplier_id
+      `SELECT po.id, po.order_number, po.status, s.name AS supplier_name, creator.name AS created_by_name,
+              po.created_at, po.notes
+       FROM purchase_orders po LEFT JOIN suppliers s ON s.id = po.supplier_id
+       JOIN users creator ON creator.id = po.created_by
       WHERE po.id = ? AND po.branch_id = ? ${requesterFilter} LIMIT 1`,
       parameters,
     ),
@@ -895,15 +900,49 @@ export async function getPurchaseOrder(id: number, branchId: number, user: AuthU
        WHERE po.id = ? AND po.branch_id = ? ${requesterFilter} ORDER BY p.name`,
       parameters,
     ),
+    query<Array<{
+       id: number; reference: string | null; received_at: Date; received_by: string;
+       product_name: string; quantity: string; unit_cost: string;
+    } & RowDataPacket>>(
+       `SELECT grn.id, grn.reference, grn.created_at AS received_at, receiver.name AS received_by,
+               p.name AS product_name, gri.quantity, gri.unit_cost
+        FROM goods_received_notes grn
+        JOIN purchase_orders po ON po.id = grn.purchase_order_id
+        JOIN users receiver ON receiver.id = grn.received_by
+        JOIN goods_received_items gri ON gri.grn_id = grn.id
+        JOIN products p ON p.id = gri.product_id
+        WHERE po.id = ? AND po.branch_id = ? ${requesterFilter}
+        ORDER BY grn.id, gri.id`,
+       parameters,
+    ),
   ]);
   if (!orders[0]) throw new HttpError(404, "Purchase order not found.");
+  const receipts = new Map<number, {
+    id: number; reference: string | null; receivedAt: string; receivedBy: string;
+    items: Array<{ product: string; quantity: string; unitCost: string }>;
+  }>();
+  for (const row of receiptRows) {
+    const receipt = receipts.get(row.id) ?? {
+       id: row.id,
+       reference: row.reference,
+       receivedAt: row.received_at.toISOString(),
+       receivedBy: row.received_by,
+       items: [],
+    };
+    receipt.items.push({ product: row.product_name, quantity: row.quantity, unitCost: row.unit_cost });
+    receipts.set(row.id, receipt);
+  }
   return {
     order: { id: orders[0].id, orderNumber: orders[0].order_number, status: orders[0].status,
-      supplier: orders[0].supplier_name, notes: orders[0].notes, createdAt: orders[0].created_at.toISOString() },
+      supplier: orders[0].supplier_name, createdBy: orders[0].created_by_name,
+      notes: orders[0].notes, createdAt: orders[0].created_at.toISOString(),
+      totalAmount: items.reduce((sum, item) => sum.plus(new Decimal(item.quantity_ordered).times(item.unit_cost)), new Decimal(0))
+        .toDecimalPlaces(2).toFixed(2) },
     items: items.map((item) => ({
       id: item.id, productId: item.product_id, name: item.name, sku: item.sku,
       quantityOrdered: item.quantity_ordered, quantityReceived: item.quantity_received, unitCost: item.unit_cost,
     })),
+    receipts: [...receipts.values()],
   };
 }
 
@@ -1004,7 +1043,7 @@ export async function receivePurchaseOrder(
       }
       return { id: existingReceipts[0].id, reference: existingReceipts[0].reference, orderStatus: order.status };
     }
-    if (!["ordered", "partially_received"].includes(order.status)) {
+    if (!["approved", "ordered", "partially_received"].includes(order.status)) {
       throw new HttpError(409, "Only approved purchase orders can receive goods.");
     }
     const grnNumber = input.reference || `GRN-${randomUUID().slice(0, 8).toUpperCase()}`;
@@ -1090,6 +1129,13 @@ export async function receivePurchaseOrder(
          VALUES (?, ?, 'received', ?)`,
         [linkedRequest.requested_by, linkedRequest.id, `${order.order_number} for request ${linkedRequest.request_number} has a new goods receipt.`],
       );
+      if (remainingItems === 0) {
+        await connection.execute(
+          `INSERT INTO purchase_request_notifications (recipient_user_id, request_id, event_type, message)
+           VALUES (?, ?, 'completed', ?)`,
+          [linkedRequest.requested_by, linkedRequest.id, `Purchase order ${order.order_number} has been fully received.`],
+        );
+      }
       await connection.execute(
         `INSERT INTO purchase_audit_logs
            (request_id, purchase_order_id, goods_received_note_id, actor_id, action, details)

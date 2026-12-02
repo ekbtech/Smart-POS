@@ -157,6 +157,10 @@ function canAccessSettings(user: User): boolean {
   return settingsSections.some(({ module }) => canAccessSettingsSection(user, module));
 }
 
+function canCreateManualPurchaseOrder(user: User): boolean {
+  return user.roles.some((role) => ["admin", "cashier", "manager", "procurement_officer"].includes(role));
+}
+
 function getLandingPath(user: User): string {
   const routeMap: Record<string, string> = {
     dashboard: "/", pos: "/pos", sales: "/sales", products: "/products/add",
@@ -208,32 +212,72 @@ const workspaceNavigationItems = [
   { module: "comparisons", route: "/comparisons", label: "Comparisons", icon: <TrendingUp size={18} aria-hidden="true" /> },
 ] as const;
 
+const purchasingNavigationItems = [
+  { route: "/purchases/approvals", label: "Purchase Approvals" },
+  { route: "/purchases/notifications", label: "Notifications" },
+  { route: "/purchases/manual-order", label: "Create Manual Draft Order" },
+  { route: "/purchases/orders", label: "Purchase Orders" },
+] as const;
+
 function WorkspaceNavigation({
   user, className, linkClassName, id, showShortcuts = false, onNavigate,
 }: { user: User; className: string; linkClassName: string; id?: string; showShortcuts?: boolean; onNavigate?: () => void }) {
+  const location = useLocation();
+  const [purchasingExpanded, setPurchasingExpanded] = useState(() => location.pathname.startsWith("/purchases"));
+  const isSidebar = className === "nav-list";
+  useEffect(() => {
+    if (location.pathname.startsWith("/purchases")) setPurchasingExpanded(true);
+  }, [location.pathname]);
   return (
     <nav className={className} id={id} aria-label="Workspace navigation">
-      {workspaceNavigationItems.map((item) => (item.module === "business_partners"
-        ? user.modules?.some((module) => module === "customers" || module === "suppliers")
-        : item.module === "settings"
-          ? canAccessSettings(user)
-          : item.module === "mpesa_payments"
-            ? user.modules?.includes("pos") && user.roles.some((role) => ["admin", "manager", "cashier"].includes(role))
-            : user.modules?.includes(item.module))
-        && (item.module !== "cashier_monitoring" || user.roles.some((role) => ["admin", "manager"].includes(role)))
-        && (item.module !== "sales" || hasTransactionHistoryAccess(user)) ? (
-            <NavLink
-              key={item.module}
-              to={item.route}
-              end={item.route === "/"}
-              onClick={onNavigate}
-              aria-label={item.label}
-              title={item.label}
-              className={({ isActive }) => `${linkClassName}${isActive ? " active" : ""}`}
-            >
-              {item.icon}<span>{item.label}</span>{showShortcuts && item.module === "pos" && <span className="nav-shortcut">F2</span>}
-            </NavLink>
-      ) : null)}
+      {workspaceNavigationItems.map((item) => {
+       const hasModuleAccess = item.module === "business_partners"
+         ? user.modules?.some((module) => module === "customers" || module === "suppliers")
+         : item.module === "settings"
+           ? canAccessSettings(user)
+           : item.module === "mpesa_payments"
+             ? user.modules?.includes("pos") && user.roles.some((role) => ["admin", "manager", "cashier"].includes(role))
+             : user.modules?.includes(item.module);
+       if (!hasModuleAccess
+         || (item.module === "cashier_monitoring" && !user.roles.some((role) => ["admin", "manager"].includes(role)))
+         || (item.module === "sales" && !hasTransactionHistoryAccess(user))) return null;
+       if (item.module === "purchases") {
+         return <div className="purchasing-nav-group" key={item.module}>
+           <button
+             type="button"
+             className={`${linkClassName} purchasing-nav-parent${location.pathname.startsWith("/purchases") ? " active" : ""}`}
+             aria-expanded={purchasingExpanded}
+             aria-controls={`purchasing-submenu-${isSidebar ? "sidebar" : "topbar"}`}
+             onClick={() => setPurchasingExpanded((expanded) => !expanded)}
+           >
+             {item.icon}<span>{item.label}</span><ChevronDown className={`purchasing-nav-chevron${purchasingExpanded ? " expanded" : ""}`} size={15} aria-hidden="true" />
+           </button>
+           {purchasingExpanded && <div
+             className={`purchasing-submenu${isSidebar ? "" : " purchasing-submenu-dropdown"}`}
+             id={`purchasing-submenu-${isSidebar ? "sidebar" : "topbar"}`}
+           >
+             {purchasingNavigationItems.filter((section) => section.route !== "/purchases/manual-order"
+               || canCreateManualPurchaseOrder(user)).map((section) => <NavLink
+               key={section.route}
+               to={section.route}
+               onClick={onNavigate}
+               className={({ isActive }) => `purchasing-submenu-item${isActive ? " active" : ""}`}
+             >{section.label}</NavLink>)}
+           </div>}
+         </div>;
+       }
+       return <NavLink
+         key={item.module}
+         to={item.route}
+         end={item.route === "/"}
+         onClick={onNavigate}
+         aria-label={item.label}
+         title={item.label}
+         className={({ isActive }) => `${linkClassName}${isActive ? " active" : ""}`}
+       >
+         {item.icon}<span>{item.label}</span>{showShortcuts && item.module === "pos" && <span className="nav-shortcut">F2</span>}
+       </NavLink>;
+      })}
     </nav>
   );
 }
@@ -489,7 +533,15 @@ function AuthenticatedApp() {
           <Route path="list" element={<ProductsPage user={me.data} mode="list" />} />
         </Route>
         <Route path="/inventory" element={<PermissionRoute module="inventory" user={me.data}><InventoryPage user={me.data} /></PermissionRoute>} />
-        <Route path="/purchases" element={<PermissionRoute module="purchases" user={me.data}><PurchasesPage user={me.data} /></PermissionRoute>} />
+        <Route path="/purchases" element={<PermissionRoute module="purchases" user={me.data}><PurchasingLayout /></PermissionRoute>}>
+          <Route index element={<Navigate to="approvals" replace />} />
+          <Route path="approvals" element={<PurchasesPage user={me.data} view="approvals" />} />
+          <Route path="notifications" element={<PurchasesPage user={me.data} view="notifications" />} />
+          <Route path="manual-order" element={canCreateManualPurchaseOrder(me.data)
+            ? <PurchasesPage user={me.data} view="manual-order" />
+            : <AccessDeniedPage />} />
+          <Route path="orders" element={<PurchasesPage user={me.data} view="orders" />} />
+        </Route>
         <Route path="/business-partners" element={<BusinessPartnersLayout user={me.data} />}>
           <Route index element={<BusinessPartnersLanding user={me.data} />} />
           <Route path="customers" element={<PermissionRoute module="customers" user={me.data}><CustomersPage user={me.data} /></PermissionRoute>} />
@@ -576,6 +628,10 @@ function ProductsLayout({ user }: { user: User }) {
 
 function canManageProducts(user: User): boolean {
   return user.roles.some((role) => ["admin", "manager", "inventory_manager"].includes(role));
+}
+
+function PurchasingLayout() {
+  return <Outlet />;
 }
 
 function BusinessPartnersLayout({ user }: { user: User }) {
@@ -726,6 +782,8 @@ function AppShell({ user }: { user: User }) {
     "/inventory": "Inventory", "/business-partners": "Business Partners",
     "/business-partners/customers": "Business Partners", "/business-partners/suppliers": "Business Partners",
     "/suppliers": "Business Partners", "/purchases": "Purchasing",
+    "/purchases/approvals": "Purchasing", "/purchases/notifications": "Purchasing",
+    "/purchases/manual-order": "Purchasing", "/purchases/orders": "Purchasing",
     "/customers": "Business Partners", "/shifts": "Cashier shifts", "/expenses": "Expenses", "/sales": "Sales & returns",
     "/settings": "Settings", "/settings/notifications": "Settings", "/settings/user-management": "Settings",
     "/settings/price-history": "Settings", "/settings/backups": "Settings", "/settings/offline-sync": "Settings",
@@ -2220,8 +2278,10 @@ type PurchaseRequestProduct = {
   id: number; sku: string; name: string; unit: string; purchasePrice: string | null; taxRate: string;
 };
 type PurchaseRequestLineDraft = { productId: string; quantity: string; unitCost: string; discountAmount: string };
+type ManualOrderLineDraft = { productId: string; quantity: string; unitCost: string };
 type PurchaseRequestSummary = {
-  id: number; requestNumber: string; supplierId: number; requestedBy: number; supplier: string; requester: string; status: string;
+  id: number; requestNumber: string; requestType: "purchase_request" | "manual_order";
+  supplierId: number | null; requestedBy: number; supplier: string | null; requester: string; status: string;
   notes: string | null; subtotal: string; discount: string; tax: string; total: string; itemCount: number;
   requestedQuantity: string; submittedAt: string | null; createdAt: string; reviewedBy: string | null;
   reviewedAt: string | null; rejectionReason: string | null; adminComments: string | null; purchaseOrderNumber: string | null;
@@ -2234,14 +2294,21 @@ type PurchaseRequestDetail = {
   }>;
 };
 type PurchaseOrderSummary = {
-  id: number; orderNumber: string; status: string; supplier: string; createdAt: string; itemCount: number;
-  orderedQuantity: string; receivedQuantity: string;
+  id: number; orderNumber: string; status: string; supplier: string | null; createdBy: string;
+  createdAt: string; itemCount: number; orderedQuantity: string; receivedQuantity: string; totalAmount: string;
 };
 type PurchaseOrderDetail = {
-  order: { id: number; orderNumber: string; status: string; supplier: string; notes: string | null; createdAt: string };
+  order: {
+    id: number; orderNumber: string; status: string; supplier: string | null; createdBy: string;
+    notes: string | null; createdAt: string; totalAmount: string;
+  };
   items: Array<{
     id: number; productId: number; name: string; sku: string; quantityOrdered: string;
     quantityReceived: string; unitCost: string;
+  }>;
+  receipts: Array<{
+    id: number; reference: string | null; receivedAt: string; receivedBy: string;
+    items: Array<{ product: string; quantity: string; unitCost: string }>;
   }>;
 };
 type PurchaseRequestNotification = {
@@ -2252,14 +2319,16 @@ type PurchaseRequestNotification = {
 const emptyPurchaseRequestLine = (): PurchaseRequestLineDraft => ({
   productId: "", quantity: "1", unitCost: "0.00", discountAmount: "0.00",
 });
+const emptyManualOrderLine = (): ManualOrderLineDraft => ({ productId: "", quantity: "1", unitCost: "" });
 const roundPurchaseMoney = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100;
 
 function PurchaseRequestLineEditor({
-  items, products, onChange,
+  items, products, onChange, useProductTaxRate = true,
 }: {
   items: PurchaseRequestLineDraft[];
   products: PurchaseRequestProduct[];
   onChange: (items: PurchaseRequestLineDraft[]) => void;
+  useProductTaxRate?: boolean;
 }) {
   const lines = items.map((item) => {
     const product = products.find((candidate) => String(candidate.id) === item.productId);
@@ -2268,7 +2337,7 @@ function PurchaseRequestLineEditor({
     const discount = Number(item.discountAmount);
     const subtotal = Number.isFinite(quantity) && Number.isFinite(unitCost) ? roundPurchaseMoney(quantity * unitCost) : 0;
     const safeDiscount = Number.isFinite(discount) ? discount : 0;
-    const taxRate = Number(product?.taxRate ?? 0);
+    const taxRate = useProductTaxRate ? Number(product?.taxRate ?? 0) : 0;
     const tax = roundPurchaseMoney(Math.max(0, subtotal - safeDiscount) * taxRate / 100);
     return { product, subtotal, discount: safeDiscount, tax, total: roundPurchaseMoney(subtotal - safeDiscount + tax) };
   });
@@ -2305,7 +2374,7 @@ function PurchaseRequestLineEditor({
           <td><input required aria-label="Line discount" type="number" min="0" step="0.01" value={item.discountAmount}
             onChange={(event) => updateLine(index, { discountAmount: event.target.value })} />
             {invalidDiscount && <small className="form-error">Discount exceeds line subtotal.</small>}</td>
-          <td>{line.product ? `${line.product.taxRate}%` : "—"}</td>
+          <td>{line.product ? `${useProductTaxRate ? line.product.taxRate : "0.00"}%` : "—"}</td>
           <td>{money(line.total)}</td>
           <td><button className="small-action" type="button" aria-label="Remove product"
             disabled={items.length <= 1} onClick={() => onChange(items.filter((_value, current) => current !== index))}>Remove</button></td>
@@ -2322,18 +2391,23 @@ function PurchaseRequestLineEditor({
   </>;
 }
 
-function PurchasesPage({ user }: { user: User }) {
+function PurchasesPage({ user, view }: {
+  user: User;
+  view: "approvals" | "notifications" | "manual-order" | "orders";
+}) {
   const query = useQueryClient();
   const isAdmin = user.roles.includes("admin");
   const isCashier = user.roles.includes("cashier");
-  const canCreateOrder = user.roles.some((role) => ["admin", "manager", "procurement_officer"].includes(role));
+  const canCreateManualOrder = canCreateManualPurchaseOrder(user);
   const canReceive = user.modules?.includes("stock_receiving") === true;
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [requestForm, setRequestForm] = useState({ supplierId: "", notes: "" });
   const [requestLines, setRequestLines] = useState<PurchaseRequestLineDraft[]>([emptyPurchaseRequestLine()]);
   const requestFormRef = useRef<HTMLFormElement>(null);
-  const [legacyForm, setLegacyForm] = useState({ supplierId: "", productId: "", quantity: "1", unitCost: "0.00", notes: "" });
+  const [manualOrderForm, setManualOrderForm] = useState({ supplierId: "", notes: "" });
+  const [manualOrderLines, setManualOrderLines] = useState<ManualOrderLineDraft[]>([]);
+  const [manualEntry, setManualEntry] = useState(emptyManualOrderLine);
   const [selectedRequestId, setSelectedRequestId] = useState<number | null>(null);
   const [editingRequestId, setEditingRequestId] = useState<number | null>(null);
   const [editRequestForm, setEditRequestForm] = useState({ supplierId: "", notes: "", adminComment: "" });
@@ -2341,6 +2415,7 @@ function PurchasesPage({ user }: { user: User }) {
   const [approvalComments, setApprovalComments] = useState("");
   const [rejectionReason, setRejectionReason] = useState("");
   const [selectedOrderId, setSelectedOrderId] = useState<number | null>(null);
+  const [receivingOrderId, setReceivingOrderId] = useState<number | null>(null);
   const [receiptKey, setReceiptKey] = useState("");
   const [receiveQuantities, setReceiveQuantities] = useState<Record<number, string>>({});
   const [receiveBatch, setReceiveBatch] = useState({ batchCode: "", expiryDate: "" });
@@ -2416,7 +2491,7 @@ function PurchasesPage({ user }: { user: User }) {
   });
   const updateRequest = useMutation({
     mutationFn: () => api.put(`/purchase-requests/${editingRequestId}`, {
-      supplierId: Number(editRequestForm.supplierId),
+      supplierId: editRequestForm.supplierId ? Number(editRequestForm.supplierId) : null,
       notes: editRequestForm.notes,
       adminComment: editRequestForm.adminComment,
       items: editRequestLines.map((item) => ({
@@ -2457,16 +2532,21 @@ function PurchasesPage({ user }: { user: User }) {
     onSuccess: () => void query.invalidateQueries({ queryKey: ["purchase-request-notifications"] }),
     onError: (reason) => setError(getErrorMessage(reason)),
   });
-  const createOrder = useMutation({
-    mutationFn: () => api.post("/purchase-orders", {
-      supplierId: Number(legacyForm.supplierId), notes: legacyForm.notes,
-      items: [{ productId: Number(legacyForm.productId), quantity: legacyForm.quantity, unitCost: legacyForm.unitCost }],
+  const createManualOrder = useMutation({
+    mutationFn: () => api.post("/purchase-orders/manual-drafts", {
+      supplierId: manualOrderForm.supplierId ? Number(manualOrderForm.supplierId) : null,
+      notes: manualOrderForm.notes,
+      items: manualOrderLines.map((item) => ({
+        productId: Number(item.productId), quantity: item.quantity, unitCost: item.unitCost,
+      })),
     }),
-    onSuccess: () => {
+    onSuccess: (response) => {
       setError("");
-      setNotice("Draft purchase order created.");
-      setLegacyForm({ ...legacyForm, notes: "" });
-      void query.invalidateQueries({ queryKey: ["purchase-orders"] });
+      setNotice(`${response.data.orderNumber} submitted for administrator approval.`);
+      setManualOrderForm({ supplierId: "", notes: "" });
+      setManualOrderLines([]);
+      setManualEntry(emptyManualOrderLine());
+      refreshRequests();
     },
     onError: (reason) => setError(getErrorMessage(reason)),
   });
@@ -2502,7 +2582,7 @@ function PurchasesPage({ user }: { user: User }) {
   const beginRequestEdit = (detail: PurchaseRequestDetail) => {
     setSelectedRequestId(detail.request.id);
     setEditingRequestId(detail.request.id);
-    setEditRequestForm({ supplierId: String(detail.request.supplierId), notes: detail.request.notes ?? "", adminComment: "" });
+    setEditRequestForm({ supplierId: detail.request.supplierId === null ? "" : String(detail.request.supplierId), notes: detail.request.notes ?? "", adminComment: "" });
     setEditRequestLines(detail.items.map((item) => ({
       productId: item.productId === null ? "" : String(item.productId),
       quantity: item.quantity, unitCost: item.unitCost, discountAmount: item.discountAmount,
@@ -2530,6 +2610,38 @@ function PurchasesPage({ user }: { user: User }) {
     }
     return true;
   };
+  const addManualOrderItem = () => {
+    const quantity = Number(manualEntry.quantity);
+    const unitCost = Number(manualEntry.unitCost);
+    if (!manualEntry.productId || !Number.isFinite(quantity) || quantity <= 0
+      || !Number.isFinite(unitCost) || unitCost <= 0) {
+      setError("Select a product and enter a quantity and unit cost greater than zero.");
+      return;
+    }
+    if (manualOrderLines.some((item) => item.productId === manualEntry.productId)) {
+      setError("This product is already in the order. Edit its quantity instead of adding a duplicate row.");
+      return;
+    }
+    setManualOrderLines([...manualOrderLines, { ...manualEntry }]);
+    setManualEntry(emptyManualOrderLine());
+    setError("");
+  };
+  const validateManualOrder = () => {
+    if (!manualOrderLines.length || manualOrderLines.some((item) => {
+      const quantity = Number(item.quantity);
+      const unitCost = Number(item.unitCost);
+      return !item.productId || !Number.isFinite(quantity) || quantity <= 0
+        || !Number.isFinite(unitCost) || unitCost <= 0;
+    })) {
+      setError("Add at least one product and enter quantities and unit costs greater than zero.");
+      return false;
+    }
+    return true;
+  };
+  const manualOrderTotal = roundPurchaseMoney(manualOrderLines.reduce(
+    (total, item) => total + Number(item.quantity) * Number(item.unitCost),
+    0,
+  ));
   const submitReceipt = () => {
     const detail = orderDetail.data;
     if (!detail) return;
@@ -2567,16 +2679,22 @@ function PurchasesPage({ user }: { user: User }) {
   const canEditRequest = (request: PurchaseRequestSummary) => isAdmin
     ? ["draft", "pending_approval", "approved", "ordered", "partially_received"].includes(request.status)
     : isCashier && request.status === "draft";
+  const pageTitle = {
+    approvals: "Purchase Approvals",
+    notifications: "Notifications",
+    "manual-order": "Create Manual Draft Order",
+    orders: "Purchase Orders",
+  }[view];
 
   return <section className="page-content operations-page">
-    <PageHeader eyebrow="PROCUREMENT" title="Purchasing" detail="Submit purchase requests, review approvals, and receive approved goods into stock." />
+    <PageHeader eyebrow="PURCHASING" title={pageTitle} detail="Manage purchase requests, order approvals, supplier orders, and stock receiving." />
     {notice && <div role="status" className="success-banner">{notice}</div>}
     {error && <ErrorBanner message={error} onRetry={() => setError("")} />}
     {(catalogue.isError || requestList.isError || orders.isError || notifications.isError) && <ErrorBanner
       message={getErrorMessage(catalogue.error ?? requestList.error ?? orders.error ?? notifications.error)}
       onRetry={() => { void catalogue.refetch(); void requestList.refetch(); void orders.refetch(); void notifications.refetch(); }} />}
 
-    {isCashier && <section className="panel operation-form-panel">
+    {view === "approvals" && isCashier && <section className="panel operation-form-panel">
       <div className="panel-heading"><div><div className="eyebrow">NEW REQUEST</div><h2>Request stock</h2></div><span className="pending-pill">Requires administrator approval</span></div>
       <form ref={requestFormRef} className="operation-form" onSubmit={(event) => {
         event.preventDefault();
@@ -2602,14 +2720,15 @@ function PurchasesPage({ user }: { user: User }) {
       </form>
     </section>}
 
+    {view === "approvals" && <>
     <section className="panel operation-table-panel">
       <div className="panel-heading"><div><div className="eyebrow">{isAdmin ? "ADMINISTRATOR QUEUE" : "CASHIER DASHBOARD"}</div>
         <h2>{isAdmin ? "Purchase Approvals" : "My Purchase Requests"}</h2></div><span className="count-badge">{requestRows.length}</span></div>
       {requestList.isPending ? <LoadingRows /> : requestRows.length ? <div className="product-table-wrap"><table className="product-table">
-        <thead><tr>{isAdmin && <th>CASHIER</th>}<th>REQUEST</th><th>SUPPLIER</th><th>PRODUCTS</th><th>QUANTITY</th><th>SUBTOTAL</th><th>DISCOUNT</th><th>TAX</th><th>TOTAL</th><th>SUBMITTED</th><th>STATUS</th><th>ACTION</th></tr></thead>
+        <thead><tr>{isAdmin && <th>SUBMITTED BY</th>}<th>REQUEST / ORDER</th><th>SUPPLIER</th><th>PRODUCTS</th><th>QUANTITY</th><th>SUBTOTAL</th><th>DISCOUNT</th><th>TAX</th><th>TOTAL</th><th>SUBMITTED</th><th>STATUS</th><th>ACTION</th></tr></thead>
         <tbody>{requestRows.map((request) => <tr key={request.id}>
           {isAdmin && <td>{request.requester}</td>}
-          <td className="sku-cell">{request.requestNumber}</td><td className="stock-cell">{request.supplier}</td>
+          <td className="sku-cell">{request.requestNumber}</td><td className="stock-cell">{request.supplier ?? "—"}</td>
           <td>{request.itemCount}</td><td>{Number(request.requestedQuantity).toFixed(3)}</td>
           <td>{money(request.subtotal)}</td><td>{money(request.discount)}</td><td>{money(request.tax)}</td><td>{money(request.total)}</td>
           <td>{request.submittedAt ? new Date(request.submittedAt).toLocaleString("en-KE") : "Draft"}</td>
@@ -2623,9 +2742,13 @@ function PurchasesPage({ user }: { user: User }) {
                 beginRequestEdit(detail);
               } catch (reason) { setError(getErrorMessage(reason)); }
             }}>Edit</button>}
-            {isAdmin && request.status === "pending_approval" && <>
+            {isAdmin && user.id !== request.requestedBy && request.status === "pending_approval" && <>
               <button className="small-action" type="button" disabled={approveRequest.isPending}
-                onClick={() => approveRequest.mutate(request.id)}>Approve</button>
+                onClick={() => {
+                  if (window.confirm(`Approve ${request.requestNumber} and make its purchase order available for receiving?`)) {
+                    approveRequest.mutate(request.id);
+                  }
+                }}>Approve</button>
               <button className="small-action" type="button" onClick={() => {
                 setSelectedRequestId(request.id);
                 setRejectionReason("");
@@ -2646,7 +2769,9 @@ function PurchasesPage({ user }: { user: User }) {
       <div className="panel-heading"><div><div className="eyebrow">REQUEST DETAILS</div><h2>{selectedRequest?.request.requestNumber ?? selectedRequestSummary?.requestNumber ?? "Purchase request"}</h2></div>
         <button className="small-action" type="button" onClick={() => { setSelectedRequestId(null); setEditingRequestId(null); }}>Close</button></div>
       {requestDetail.isPending ? <LoadingRows /> : requestDetail.isError ? <ErrorBanner message={getErrorMessage(requestDetail.error)} onRetry={() => void requestDetail.refetch()} /> : selectedRequest && <>
-        <p>{selectedRequest.request.supplier} · Requested by {selectedRequest.request.requester} · {selectedRequest.request.notes || "No additional notes"}</p>
+        <p>{selectedRequest.request.requestType === "manual_order" ? "Manual order" : "Purchase request"} ·
+          {selectedRequest.request.supplier ?? "No supplier"} · Submitted by {selectedRequest.request.requester} ·
+          {selectedRequest.request.notes || "No additional notes"}</p>
         {selectedRequest.request.rejectionReason && <div className="error-banner">Rejection reason: {selectedRequest.request.rejectionReason}</div>}
         {selectedRequest.request.adminComments && <p>Administrator comments: {selectedRequest.request.adminComments}</p>}
         <div className="product-table-wrap"><table className="product-table">
@@ -2657,14 +2782,22 @@ function PurchasesPage({ user }: { user: User }) {
           </tr>)}</tbody>
         </table></div>
         <p>Subtotal {money(selectedRequest.request.subtotal)} · Discount {money(selectedRequest.request.discount)} · Tax {money(selectedRequest.request.tax)} · Grand total <strong>{money(selectedRequest.request.total)}</strong></p>
-        {isAdmin && selectedRequest.request.status === "pending_approval" && <>
+        {isAdmin && user.id !== selectedRequest.request.requestedBy && selectedRequest.request.status === "pending_approval" && <>
           <label>Approval comments<input value={approvalComments} onChange={(event) => setApprovalComments(event.target.value)} maxLength={1000} /></label>
           <label>Rejection reason<input value={rejectionReason} onChange={(event) => setRejectionReason(event.target.value)} minLength={3} maxLength={1000} /></label>
           <div className="row-actions">
             <button className="button button-dark" type="button" disabled={approveRequest.isPending}
-              onClick={() => approveRequest.mutate(selectedRequest.request.id)}>Approve and create purchase order</button>
+              onClick={() => {
+                if (window.confirm(`Approve ${selectedRequest.request.requestNumber} and make it available for receiving?`)) {
+                  approveRequest.mutate(selectedRequest.request.id);
+                }
+              }}>Approve order</button>
             <button className="button button-light" type="button" disabled={rejectRequest.isPending || rejectionReason.trim().length < 3}
-              onClick={() => rejectRequest.mutate(selectedRequest.request.id)}>Reject request</button>
+              onClick={() => {
+                if (window.confirm(`Reject ${selectedRequest.request.requestNumber}? The cashier will see this reason.`)) {
+                  rejectRequest.mutate(selectedRequest.request.id);
+                }
+              }}>Reject request</button>
           </div>
         </>}
       </>}
@@ -2673,14 +2806,21 @@ function PurchasesPage({ user }: { user: User }) {
     {editingRequestId !== null && <section className="panel operation-form-panel">
       <div className="panel-heading"><div><div className="eyebrow">{isAdmin ? "ADMINISTRATOR EDIT" : "DRAFT EDIT"}</div><h2>Edit purchase request</h2></div></div>
       <form className="operation-form" onSubmit={(event) => { event.preventDefault(); updateRequest.mutate(); }}>
-        <label>Supplier<select required value={editRequestForm.supplierId} onChange={(event) => setEditRequestForm({ ...editRequestForm, supplierId: event.target.value })}>
-          <option value="">Select supplier</option>{catalogueSuppliers.map((supplier) => <option key={supplier.id} value={supplier.id}>{supplier.name}</option>)}
+        <label>Supplier{selectedRequest?.request.requestType !== "manual_order" && " (required)"}<select
+          required={selectedRequest?.request.requestType !== "manual_order"}
+          value={editRequestForm.supplierId} onChange={(event) => setEditRequestForm({ ...editRequestForm, supplierId: event.target.value })}>
+          <option value="">No supplier</option>{catalogueSuppliers.map((supplier) => <option key={supplier.id} value={supplier.id}>{supplier.name}</option>)}
         </select></label>
         <label>Additional notes<textarea rows={2} maxLength={1000} value={editRequestForm.notes}
           onChange={(event) => setEditRequestForm({ ...editRequestForm, notes: event.target.value })} /></label>
         {isAdmin && <label>Administrator comment<input maxLength={1000} value={editRequestForm.adminComment}
           onChange={(event) => setEditRequestForm({ ...editRequestForm, adminComment: event.target.value })} /></label>}
-        <PurchaseRequestLineEditor items={editRequestLines} products={catalogueProducts} onChange={setEditRequestLines} />
+        <PurchaseRequestLineEditor
+          items={editRequestLines}
+          products={catalogueProducts}
+          onChange={setEditRequestLines}
+          useProductTaxRate={selectedRequest?.request.requestType !== "manual_order"}
+        />
         <div className="row-actions">
           <button className="button button-dark" type="submit" disabled={updateRequest.isPending}>{updateRequest.isPending ? "Saving…" : "Save changes"}</button>
           <button className="button button-light" type="button" onClick={() => setEditingRequestId(null)}>Cancel</button>
@@ -2688,82 +2828,173 @@ function PurchasesPage({ user }: { user: User }) {
       </form>
     </section>}
 
-    <section className="panel operation-table-panel">
+    </>}
+
+    {view === "notifications" && <section className="panel operation-table-panel">
       <div className="panel-heading"><div><div className="eyebrow">PURCHASE UPDATES</div><h2>Notifications</h2></div><span className="count-badge">{openNotifications.length}</span></div>
       {notifications.isPending ? <LoadingRows /> : notifications.data?.length ? <div className="product-table-wrap"><table className="product-table">
-        <thead><tr><th>MESSAGE</th><th>REQUEST</th><th>DATE</th><th>ACTION</th></tr></thead>
+        <thead><tr><th>MESSAGE</th><th>ORDER / REQUEST</th><th>DATE &amp; TIME</th><th>ACTION</th></tr></thead>
         <tbody>{notifications.data.map((item) => <tr key={item.id}>
           <td>{item.message}</td><td>{item.requestNumber}</td><td>{new Date(item.createdAt).toLocaleString("en-KE")}</td>
           <td>{item.readAt ? "Read" : <button className="small-action" type="button" disabled={markNotificationRead.isPending}
             onClick={() => markNotificationRead.mutate(item.id)}>Mark read</button>}</td>
         </tr>)}</tbody>
       </table></div> : <EmptyState title="No purchase updates" detail="Request and receiving notifications will appear here." />}
-    </section>
+    </section>}
 
-    {canCreateOrder && <section className="panel operation-form-panel">
-      <div className="panel-heading"><div><div className="eyebrow">LEGACY PURCHASE ORDER</div><h2>Create a manual draft order</h2></div></div>
-      <form className="operation-form" onSubmit={(event) => { event.preventDefault(); createOrder.mutate(); }}>
-        <label>Supplier<select required value={legacyForm.supplierId} onChange={(event) => setLegacyForm({ ...legacyForm, supplierId: event.target.value })}>
-          <option value="">Select supplier</option>{catalogueSuppliers.map((supplier) => <option key={supplier.id} value={supplier.id}>{supplier.name}</option>)}
+    {view === "manual-order" && canCreateManualOrder && <section className="panel operation-form-panel">
+      <div className="panel-heading">
+        <div><div className="eyebrow">NEW ORDER</div><h2>Create a manual draft order</h2></div>
+        <span className="pending-pill">Requires administrator approval</span>
+      </div>
+      <form className="operation-form" onSubmit={(event) => {
+        event.preventDefault();
+        if (validateManualOrder()) createManualOrder.mutate();
+      }}>
+        <label>Supplier (optional)<select value={manualOrderForm.supplierId}
+          onChange={(event) => setManualOrderForm({ ...manualOrderForm, supplierId: event.target.value })}>
+          <option value="">No supplier</option>
+          {catalogueSuppliers.map((supplier) => <option key={supplier.id} value={supplier.id}>{supplier.name}</option>)}
         </select></label>
-        <label>Product<select required value={legacyForm.productId} onChange={(event) => {
-          const product = catalogueProducts.find((item) => String(item.id) === event.target.value);
-          setLegacyForm({ ...legacyForm, productId: event.target.value, unitCost: product?.purchasePrice ?? "0.00" });
-        }}><option value="">Select product</option>{catalogueProducts.map((product) => <option key={product.id} value={product.id}>{product.name} · {product.sku}</option>)}</select></label>
-        <label>Quantity<input required type="number" min="0.001" step="0.001" value={legacyForm.quantity} onChange={(event) => setLegacyForm({ ...legacyForm, quantity: event.target.value })} /></label>
-        <label>Unit cost (KES)<input required type="number" min="0" step="0.01" value={legacyForm.unitCost} onChange={(event) => setLegacyForm({ ...legacyForm, unitCost: event.target.value })} /></label>
-        <label>Notes<input maxLength={1000} value={legacyForm.notes} onChange={(event) => setLegacyForm({ ...legacyForm, notes: event.target.value })} placeholder="Optional delivery notes" /></label>
-        <button className="button button-dark" disabled={createOrder.isPending}>{createOrder.isPending ? "Creating…" : "Create draft order"}</button>
+        <label>Notes<input maxLength={1000} value={manualOrderForm.notes}
+          onChange={(event) => setManualOrderForm({ ...manualOrderForm, notes: event.target.value })} placeholder="Optional order notes" /></label>
+        <div className="manual-order-entry">
+          <label>Product<select value={manualEntry.productId} onChange={(event) => {
+            const product = catalogueProducts.find((item) => String(item.id) === event.target.value);
+            setManualEntry({
+              ...manualEntry, productId: event.target.value,
+              unitCost: product?.purchasePrice && Number(product.purchasePrice) > 0 ? product.purchasePrice : "",
+            });
+          }}>
+            <option value="">Select product</option>
+            {catalogueProducts.map((product) => <option key={product.id} value={product.id}>{product.name} · {product.sku}</option>)}
+          </select></label>
+          <label>Quantity<input type="number" min="0.001" step="0.001" value={manualEntry.quantity}
+            onChange={(event) => setManualEntry({ ...manualEntry, quantity: event.target.value })} /></label>
+          <label>Unit Cost (KES)<input type="number" min="0.01" step="0.01" value={manualEntry.unitCost}
+            onChange={(event) => setManualEntry({ ...manualEntry, unitCost: event.target.value })} /></label>
+          <button className="button button-light" type="button" onClick={addManualOrderItem}>Add Item</button>
+        </div>
+        <div className="product-table-wrap manual-order-table"><table className="product-table">
+          <thead><tr><th>No.</th><th>Product</th><th>Quantity</th><th>Unit Cost</th><th>Supplier</th><th>Total</th><th>Action</th></tr></thead>
+          <tbody>{manualOrderLines.map((item, index) => {
+            const product = catalogueProducts.find((candidate) => String(candidate.id) === item.productId);
+            return <tr key={item.productId}>
+              <td>{index + 1}</td><td className="stock-cell">{product?.name ?? `Product ${item.productId}`}</td>
+              <td><input aria-label={`Quantity for ${product?.name ?? "product"}`} type="number" min="0.001" step="0.001"
+                value={item.quantity} onChange={(event) => setManualOrderLines(manualOrderLines.map((line, current) =>
+                  current === index ? { ...line, quantity: event.target.value } : line))} /></td>
+              <td><input aria-label={`Unit cost for ${product?.name ?? "product"}`} type="number" min="0.01" step="0.01"
+                value={item.unitCost} onChange={(event) => setManualOrderLines(manualOrderLines.map((line, current) =>
+                  current === index ? { ...line, unitCost: event.target.value } : line))} /></td>
+              <td>{catalogueSuppliers.find((supplier) => String(supplier.id) === manualOrderForm.supplierId)?.name ?? "—"}</td>
+              <td>{money(roundPurchaseMoney(Number(item.quantity) * Number(item.unitCost)))}</td>
+              <td><button className="small-action" type="button" aria-label={`Remove ${product?.name ?? "product"}`}
+                onClick={() => setManualOrderLines(manualOrderLines.filter((_line, current) => current !== index))}>Remove</button></td>
+            </tr>;
+          })}</tbody>
+          <tfoot><tr><th colSpan={5}>Grand Total</th><th>{money(manualOrderTotal)}</th><th /></tr></tfoot>
+        </table></div>
+        {!manualOrderLines.length && <p className="operation-note">Add products to calculate the order total.</p>}
+        <button className="button button-dark" disabled={createManualOrder.isPending || catalogue.isPending}>
+          {createManualOrder.isPending ? "Submitting…" : "Create Draft Order"}
+        </button>
       </form>
     </section>}
 
-    <section className="panel operation-table-panel">
-      <div className="panel-heading"><div><div className="eyebrow">ORDER TRACKING</div><h2>Purchase orders</h2></div></div>
-      {orders.isPending ? <LoadingRows /> : <div className="product-table-wrap"><table className="product-table">
-        <thead><tr><th>ORDER</th><th>SUPPLIER</th><th>ITEMS</th><th>QUANTITY RECEIVED</th><th>STATUS</th><th>ACTION</th></tr></thead>
-        <tbody>{orders.data?.map((order) => <tr key={order.id}>
-          <td className="sku-cell">{order.orderNumber}</td><td className="stock-cell">{order.supplier}</td><td>{order.itemCount}</td>
-          <td>{Number(order.receivedQuantity).toFixed(3)} / {Number(order.orderedQuantity).toFixed(3)}</td>
-          <td><span className={`product-status ${["fully_received", "received"].includes(order.status) ? "" : "status-low"}`}><i />
-            {order.status === "received" ? "FULLY RECEIVED" : order.status.replaceAll("_", " ").toUpperCase()}</span></td>
-          <td className="row-actions">
-            {order.status === "draft" && user.roles.some((role) => ["admin", "manager"].includes(role)) && <button className="small-action"
-              type="button" onClick={() => approveOrder.mutate(order.id)} disabled={approveOrder.isPending}>Approve</button>}
-            {canReceive && ["ordered", "partially_received"].includes(order.status) && <button className="small-action" type="button"
-              onClick={() => { setSelectedOrderId(order.id); setReceiptKey(createUuid()); setError(""); }}
-              disabled={receive.isPending}>Receive goods</button>}
-          </td>
-        </tr>)}</tbody>
-      </table>{!orders.data?.length && <EmptyState title="No purchase orders" detail="Approved requests and manually created orders will appear here." />}</div>}
-    </section>
-
-    {canReceive && selectedOrderId !== null && <section className="panel operation-form-panel">
-      <div className="panel-heading"><div><div className="eyebrow">GOODS RECEIVING</div><h2>{selectedOrder?.order.orderNumber ?? "Receive purchase order"}</h2></div>
-        <button className="small-action" type="button" onClick={() => { setSelectedOrderId(null); setReceiptKey(""); }}>Close</button></div>
-      {orderDetail.isPending ? <LoadingRows /> : orderDetail.isError ? <ErrorBanner message={getErrorMessage(orderDetail.error)} onRetry={() => void orderDetail.refetch()} /> : selectedOrder && <>
-        <p>Supplier: {selectedOrder.order.supplier} · Received by: {user.name} · Receiving date: {new Date().toLocaleString("en-KE")}</p>
-        <div className="receive-batch-fields">
-          <label>Batch / lot code<input value={receiveBatch.batchCode} onChange={(event) => setReceiveBatch({ ...receiveBatch, batchCode: event.target.value })} placeholder="Optional" /></label>
-          <label>Expiry date<input type="date" value={receiveBatch.expiryDate} onChange={(event) => setReceiveBatch({ ...receiveBatch, expiryDate: event.target.value })} /></label>
-        </div>
-        <div className="product-table-wrap"><table className="product-table">
-          <thead><tr><th>PRODUCT</th><th>ORDERED</th><th>RECEIVED</th><th>OUTSTANDING</th><th>UNIT COST</th><th>ACTUAL RECEIVED</th><th>RECEIVED VALUE</th></tr></thead>
-          <tbody>{selectedOrder.items.map((item) => {
-            const outstanding = Number(item.quantityOrdered) - Number(item.quantityReceived);
-            const quantity = Number(receiveQuantities[item.id] ?? 0);
-            return <tr key={item.id}><td>{item.name} · {item.sku}</td><td>{Number(item.quantityOrdered).toFixed(3)}</td>
-              <td>{Number(item.quantityReceived).toFixed(3)}</td><td>{outstanding.toFixed(3)}</td><td>{money(item.unitCost)}</td>
-              <td><input aria-label={`Quantity received for ${item.name}`} type="number" min="0" max={outstanding} step="0.001"
-                value={receiveQuantities[item.id] ?? ""} onChange={(event) => setReceiveQuantities({ ...receiveQuantities, [item.id]: event.target.value })} /></td>
-              <td>{money(roundPurchaseMoney(quantity * Number(item.unitCost)))}</td>
+    {view === "orders" && <>
+      <section className="panel operation-table-panel">
+        <div className="panel-heading"><div><div className="eyebrow">ORDER HISTORY</div><h2>Purchase orders</h2></div></div>
+        {orders.isPending ? <LoadingRows /> : <div className="product-table-wrap"><table className="product-table">
+          <thead><tr><th>ORDER</th><th>SUPPLIER</th><th>CASHIER</th><th>PRODUCTS</th><th>TOTAL QUANTITY</th><th>TOTAL AMOUNT</th><th>ORDER DATE</th><th>APPROVAL STATUS</th><th>RECEIVING STATUS</th><th>ACTION</th></tr></thead>
+          <tbody>{orders.data?.map((order) => {
+            const approvalStatus = order.status === "pending_approval" ? "Pending Approval"
+              : order.status === "rejected" ? "Rejected"
+                : order.status === "draft" ? "Draft"
+                  : ["approved", "ordered", "partially_received", "fully_received", "received"].includes(order.status) ? "Approved" : order.status;
+            const receivingStatus = ["fully_received", "received"].includes(order.status) ? "Fully Received"
+              : order.status === "partially_received" ? "Partially Received"
+                : ["approved", "ordered"].includes(order.status) ? "Awaiting Receipt" : "—";
+            return <tr key={order.id}>
+              <td className="sku-cell">{order.orderNumber}</td><td>{order.supplier ?? "—"}</td><td>{order.createdBy}</td>
+              <td>{order.itemCount}</td><td>{Number(order.orderedQuantity).toFixed(3)}</td><td>{money(order.totalAmount)}</td>
+              <td>{new Date(order.createdAt).toLocaleString("en-KE")}</td><td>{approvalStatus}</td><td>{receivingStatus}</td>
+              <td className="row-actions">
+                <button className="small-action" type="button" onClick={() => {
+                  setSelectedOrderId(order.id);
+                  setReceivingOrderId(null);
+                }}>View</button>
+                {order.status === "draft" && user.roles.some((role) => ["admin", "manager"].includes(role)) && <button className="small-action"
+                  type="button" onClick={() => {
+                    if (window.confirm(`Approve purchase order ${order.orderNumber}?`)) approveOrder.mutate(order.id);
+                  }} disabled={approveOrder.isPending}>Approve</button>}
+                {canReceive && ["approved", "ordered", "partially_received"].includes(order.status) && <button className="small-action" type="button"
+                  onClick={() => {
+                    setSelectedOrderId(order.id);
+                    setReceivingOrderId(order.id);
+                    setReceiptKey(createUuid());
+                    setError("");
+                  }} disabled={receive.isPending}>Receive goods</button>}
+              </td>
             </tr>;
           })}</tbody>
-        </table></div>
-        <button className="button button-dark" type="button" disabled={receive.isPending} onClick={submitReceipt}>
-          {receive.isPending ? "Saving receipt…" : "Confirm goods received"}
-        </button>
-      </>}
-    </section>}
+        </table>{!orders.data?.length && <EmptyState title="No purchase orders" detail="Submitted and approved orders will appear here." />}</div>}
+      </section>
+
+      {selectedOrderId !== null && <section className="panel operation-form-panel">
+        <div className="panel-heading"><div><div className="eyebrow">{receivingOrderId === selectedOrderId ? "GOODS RECEIVING" : "ORDER DETAILS"}</div>
+          <h2>{selectedOrder?.order.orderNumber ?? "Purchase order"}</h2></div>
+          <button className="small-action" type="button" onClick={() => {
+            setSelectedOrderId(null);
+            setReceivingOrderId(null);
+            setReceiptKey("");
+          }}>Close</button></div>
+        {orderDetail.isPending ? <LoadingRows /> : orderDetail.isError ? <ErrorBanner message={getErrorMessage(orderDetail.error)} onRetry={() => void orderDetail.refetch()} /> : selectedOrder && <>
+          <p>Supplier: {selectedOrder.order.supplier ?? "—"} · Created by: {selectedOrder.order.createdBy} ·
+            Order date: {new Date(selectedOrder.order.createdAt).toLocaleString("en-KE")} · Total: {money(selectedOrder.order.totalAmount)}</p>
+          {selectedOrder.order.notes && <p>{selectedOrder.order.notes}</p>}
+          {receivingOrderId === selectedOrderId && <>
+            <p>Received by: {user.name} · Receiving date: {new Date().toLocaleString("en-KE")}</p>
+            <div className="receive-batch-fields">
+              <label>Batch / lot code<input value={receiveBatch.batchCode} onChange={(event) => setReceiveBatch({ ...receiveBatch, batchCode: event.target.value })} placeholder="Optional" /></label>
+              <label>Expiry date<input type="date" value={receiveBatch.expiryDate} onChange={(event) => setReceiveBatch({ ...receiveBatch, expiryDate: event.target.value })} /></label>
+            </div>
+          </>}
+          <div className="product-table-wrap"><table className="product-table">
+            <thead><tr><th>PRODUCT</th><th>ORDERED</th><th>RECEIVED</th><th>OUTSTANDING</th><th>UNIT COST</th>
+              {receivingOrderId === selectedOrderId && <><th>ACTUAL RECEIVED</th><th>RECEIVED VALUE</th></>}</tr></thead>
+            <tbody>{selectedOrder.items.map((item) => {
+              const outstanding = Number(item.quantityOrdered) - Number(item.quantityReceived);
+              const quantity = Number(receiveQuantities[item.id] ?? 0);
+              return <tr key={item.id}><td>{item.name} · {item.sku}</td><td>{Number(item.quantityOrdered).toFixed(3)}</td>
+                <td>{Number(item.quantityReceived).toFixed(3)}</td><td>{outstanding.toFixed(3)}</td><td>{money(item.unitCost)}</td>
+                {receivingOrderId === selectedOrderId && <>
+                  <td><input aria-label={`Quantity received for ${item.name}`} type="number" min="0" max={outstanding} step="0.001"
+                    value={receiveQuantities[item.id] ?? ""} onChange={(event) => setReceiveQuantities({ ...receiveQuantities, [item.id]: event.target.value })} /></td>
+                  <td>{money(roundPurchaseMoney(quantity * Number(item.unitCost)))}</td>
+                </>}
+              </tr>;
+            })}</tbody>
+          </table></div>
+          {!!selectedOrder.receipts.length && <div className="purchase-receipt-history">
+            <h3>Receiving history</h3>
+            <div className="product-table-wrap"><table className="product-table">
+              <thead><tr><th>RECEIPT</th><th>RECEIVED DATE</th><th>RECEIVED BY</th><th>PRODUCT QUANTITIES</th></tr></thead>
+              <tbody>{selectedOrder.receipts.map((receipt) => <tr key={receipt.id}>
+                <td>{receipt.reference ?? `Receipt ${receipt.id}`}</td>
+                <td>{new Date(receipt.receivedAt).toLocaleString("en-KE")}</td>
+                <td>{receipt.receivedBy}</td>
+                <td>{receipt.items.map((item) => `${item.product}: ${Number(item.quantity).toFixed(3)}`).join(", ")}</td>
+              </tr>)}</tbody>
+            </table></div>
+          </div>}
+          {receivingOrderId === selectedOrderId && <button className="button button-dark" type="button"
+            disabled={receive.isPending} onClick={submitReceipt}>
+            {receive.isPending ? "Saving receipt…" : "Confirm goods received"}
+          </button>}
+        </>}
+      </section>}
+    </>}
   </section>;
 }
 

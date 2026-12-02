@@ -49,7 +49,8 @@ import {
   listTransferBranches, receiveInventoryTransfer,
 } from "./operations.js";
 import {
-  approvePurchaseRequest, approvePurchaseRequestSchema, cancelPurchaseRequest, createPurchaseRequest,
+  approvePurchaseRequest, approvePurchaseRequestSchema, cancelPurchaseRequest, createManualDraftOrder,
+  createManualDraftOrderSchema, createPurchaseRequest,
   createPurchaseRequestSchema, getPurchaseRequest, listPurchaseRequestCatalogue, listPurchaseRequestNotifications,
   listPurchaseRequests, markPurchaseRequestNotificationRead, rejectPurchaseRequest, rejectPurchaseRequestSchema,
   submitPurchaseRequest, updatePurchaseRequest, updatePurchaseRequestSchema,
@@ -1260,6 +1261,16 @@ app.post("/api/purchase-requests", authenticate, requireModule("purchases"), req
     next(error);
   }
 });
+
+app.post("/api/purchase-orders/manual-drafts", authenticate, requireModule("purchases"),
+  requireRoles("admin", "cashier", "manager", "procurement_officer"), (req, res, next) => {
+    try {
+      const input = createManualDraftOrderSchema.parse(req.body);
+      handleOperation(() => createManualDraftOrder(input, req.user!), res, next, 201);
+    } catch (error) {
+      next(error);
+    }
+  });
 
 app.post("/api/purchase-requests/:id/submit", authenticate, requireModule("purchases"), requireRoles("cashier"), (req, res, next) => {
   const id = positiveId(req.params.id ?? "");

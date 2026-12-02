@@ -131,7 +131,7 @@ export async function updateProduct(id: number, input: z.infer<typeof updateProd
         const [orders] = await connection.execute<Array<{ id: number } & import("mysql2").RowDataPacket>>(
           `SELECT poi.id FROM purchase_order_items poi
            JOIN purchase_orders po ON po.id = poi.purchase_order_id
-           WHERE poi.product_id = ? AND po.status IN ('draft', 'ordered', 'partially_received')
+           WHERE poi.product_id = ? AND po.status IN ('draft', 'pending_approval', 'approved', 'ordered', 'partially_received')
            LIMIT 1`,
           [id],
         );
@@ -241,7 +241,7 @@ async function assertNoOpenProductWork(connection: PoolConnection, id: number): 
   const [openOrders] = await connection.execute<Array<{ id: number } & import("mysql2").RowDataPacket>>(
     `SELECT poi.id FROM purchase_order_items poi
      JOIN purchase_orders po ON po.id = poi.purchase_order_id
-     WHERE poi.product_id = ? AND po.status IN ('draft', 'ordered', 'partially_received')
+     WHERE poi.product_id = ? AND po.status IN ('draft', 'pending_approval', 'approved', 'ordered', 'partially_received')
      LIMIT 1 FOR UPDATE`,
     [id],
   );

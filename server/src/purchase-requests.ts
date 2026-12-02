@@ -19,6 +19,17 @@ const requestItemSchema = z.object({
   unitCost: moneySchema,
   discountAmount: moneySchema.default("0.00"),
 }).strict();
+const manualOrderItemSchema = z.object({
+  productId: z.number().int().positive(),
+  quantity: quantitySchema,
+  unitCost: moneySchema.refine((value) => new Decimal(value).greaterThan(0), "Unit cost must be greater than zero."),
+}).strict();
+const manualOrderItemsSchema = z.array(manualOrderItemSchema).min(1).max(100)
+  .superRefine((items, context) => {
+    if (new Set(items.map((item) => item.productId)).size !== items.length) {
+      context.addIssue({ code: "custom", message: "A product may only appear once per order." });
+    }
+  });
 
 const requestItemsSchema = z.array(requestItemSchema).min(1).max(100)
   .superRefine((items, context) => {
@@ -35,10 +46,16 @@ export const createPurchaseRequestSchema = z.object({
 }).strict();
 
 export const updatePurchaseRequestSchema = z.object({
-  supplierId: z.number().int().positive(),
+  supplierId: z.number().int().positive().nullable(),
   notes: z.string().trim().max(1000).optional(),
   adminComment: z.string().trim().max(1000).optional(),
   items: requestItemsSchema,
+}).strict();
+
+export const createManualDraftOrderSchema = z.object({
+  supplierId: z.number().int().positive().nullable().optional(),
+  notes: z.string().trim().max(1000).optional(),
+  items: manualOrderItemsSchema,
 }).strict();
 
 export const rejectPurchaseRequestSchema = z.object({
@@ -76,8 +93,9 @@ type RequestRecord = RowDataPacket & {
   id: number;
   request_number: string;
   branch_id: number;
-  supplier_id: number;
-  supplier_name: string;
+  supplier_id: number | null;
+  supplier_name: string | null;
+  request_type: "purchase_request" | "manual_order";
   requested_by: number;
   requester_name: string;
   status: string;
@@ -158,6 +176,7 @@ async function loadProductSnapshots(
   connection: PoolConnection,
   items: RequestItemInput[],
   existingProductIds: Set<number> = new Set(),
+  useProductTaxRate = true,
 ): Promise<CalculatedLine[]> {
   const ids = items.map((item) => item.productId);
   const [products] = await connection.execute<Array<ProductSnapshot & RowDataPacket>>(
@@ -175,7 +194,7 @@ async function loadProductSnapshots(
     if (!product.is_active && !existingProductIds.has(item.productId)) {
       throw new HttpError(409, `${product.name} is inactive and cannot be added to a purchase request.`);
     }
-    return { ...item, taxRate: product.tax_rate };
+    return { ...item, taxRate: useProductTaxRate ? product.tax_rate : "0.00" };
   }));
   return calculated.lines.map((line) => {
     const product = productById.get(line.productId)!;
@@ -222,7 +241,7 @@ async function addUserNotification(
   connection: PoolConnection,
   recipientId: number,
   requestId: number,
-  eventType: "submitted" | "edited" | "approved" | "rejected" | "order_ready" | "received",
+  eventType: "submitted" | "edited" | "approved" | "rejected" | "order_ready" | "received" | "completed",
   message: string,
 ) {
   await connection.execute(
@@ -293,6 +312,61 @@ async function saveRequestItemsAndTotals(
 function createRequestNumber() {
   const date = new Date().toISOString().slice(0, 10).replaceAll("-", "");
   return `PR-${date}-${randomUUID().slice(0, 8).toUpperCase()}`;
+}
+
+function createManualOrderNumber() {
+  const date = new Date().toISOString().slice(0, 10).replaceAll("-", "");
+  return `PO-${date}-${randomUUID().slice(0, 8).toUpperCase()}`;
+}
+
+export async function createManualDraftOrder(
+  input: z.infer<typeof createManualDraftOrderSchema>,
+  user: AuthUser,
+) {
+  if (!user.roles.some((role) => ["admin", "cashier", "manager", "procurement_officer"].includes(role))) {
+    throw new HttpError(403, "Manual purchase-order permission required.");
+  }
+  return withTransaction(async (connection) => {
+    const supplierId = input.supplierId ?? null;
+    if (supplierId !== null) await ensureActiveSupplier(connection, supplierId);
+    const requestItems: RequestItemInput[] = input.items.map((item) => ({ ...item, discountAmount: "0.00" }));
+    const lines = await loadProductSnapshots(connection, requestItems, new Set(), false);
+    const totals = totalsFromLines(lines);
+    const orderNumber = createManualOrderNumber();
+    const [requestResult] = await connection.execute(
+      `INSERT INTO purchase_requests
+         (request_number, request_type, branch_id, supplier_id, requested_by, status, notes,
+          subtotal, discount, tax, total, submitted_at)
+       VALUES (?, 'manual_order', ?, ?, ?, 'pending_approval', ?, ?, ?, ?, ?, UTC_TIMESTAMP(3))`,
+      [orderNumber, user.branchId, supplierId, user.id, input.notes || null,
+        totals.subtotal, totals.discount, totals.tax, totals.total],
+    );
+    const requestId = (requestResult as ResultSetHeader).insertId;
+    await replaceRequestItems(connection, requestId, lines);
+    const [orderResult] = await connection.execute(
+      `INSERT INTO purchase_orders
+         (branch_id, supplier_id, order_number, status, notes, created_by, purchase_request_id)
+       VALUES (?, ?, ?, 'pending_approval', ?, ?, ?)`,
+      [user.branchId, supplierId, orderNumber, input.notes || null, user.id, requestId],
+    );
+    const orderId = (orderResult as ResultSetHeader).insertId;
+    for (const line of lines) {
+      await connection.execute(
+        `INSERT INTO purchase_order_items (purchase_order_id, product_id, quantity_ordered, unit_cost)
+         VALUES (?, ?, ?, ?)`,
+        [orderId, line.productId, line.quantity, line.unitCost],
+      );
+    }
+    await notifyAdministrators(connection, requestId, `${orderNumber} is waiting for administrator approval.`);
+    await writePurchaseAudit(connection, user.id, "manual_order.submitted", requestId, orderId, {
+      orderNumber, supplierId, notes: input.notes || null, totals,
+      items: lines.map((line) => ({
+        productId: line.productId, sku: line.sku, name: line.name,
+        quantity: line.quantity, unitCost: line.unitCost, total: line.total,
+      })),
+    });
+    return { id: requestId, purchaseOrderId: orderId, orderNumber, status: "pending_approval", ...totals };
+  });
 }
 
 export async function listPurchaseRequestCatalogue() {
@@ -388,7 +462,7 @@ export async function submitPurchaseRequest(id: number, user: AuthUser) {
 async function syncApprovedPurchaseOrder(
   connection: PoolConnection,
   requestId: number,
-  supplierId: number,
+  supplierId: number | null,
   notes: string | undefined,
   lines: CalculatedLine[],
 ) {
@@ -398,7 +472,7 @@ async function syncApprovedPurchaseOrder(
   );
   const order = orders[0];
   if (!order) return null;
-  if (!["ordered", "partially_received"].includes(order.status)) {
+  if (!["pending_approval", "approved", "ordered", "partially_received"].includes(order.status)) {
     throw new HttpError(409, "This purchase order can no longer be edited.");
   }
   const [existingItems] = await connection.execute<Array<RowDataPacket & {
@@ -449,7 +523,9 @@ async function syncApprovedPurchaseOrder(
   );
   const status = Number(receiptTotals[0]?.outstanding_lines ?? 0) === 0
     ? "fully_received"
-    : new Decimal(receiptTotals[0]?.received_quantity ?? "0").greaterThan(0) ? "partially_received" : "ordered";
+    : new Decimal(receiptTotals[0]?.received_quantity ?? "0").greaterThan(0)
+      ? "partially_received"
+      : order.status;
   await connection.execute("UPDATE purchase_orders SET status = ? WHERE id = ?", [status, order.id]);
   await connection.execute(
     "UPDATE purchase_requests SET status = ? WHERE id = ?",
@@ -466,10 +542,11 @@ export async function updatePurchaseRequest(
   const isAdmin = user.roles.includes("admin");
   return withTransaction(async (connection) => {
     const [requests] = await connection.execute<Array<RowDataPacket & {
-      id: number; request_number: string; branch_id: number; supplier_id: number; requested_by: number; status: string;
-      subtotal: string; discount: string; tax: string; total: string;
+      id: number; request_number: string; branch_id: number; supplier_id: number | null; requested_by: number; status: string;
+      request_type: "purchase_request" | "manual_order"; subtotal: string; discount: string; tax: string; total: string;
     }>>(
-      `SELECT id, request_number, branch_id, supplier_id, requested_by, status, subtotal, discount, tax, total
+      `SELECT id, request_number, branch_id, supplier_id, requested_by, status, request_type,
+              subtotal, discount, tax, total
        FROM purchase_requests WHERE id = ? FOR UPDATE`,
       [id],
     );
@@ -479,7 +556,7 @@ export async function updatePurchaseRequest(
     const isAdminEditable = isAdmin && ["draft", "pending_approval", "approved", "ordered", "partially_received"].includes(request.status);
     if (!isOwnerDraft && !isAdminEditable) throw new HttpError(403, "You cannot edit this purchase request.");
 
-    await ensureActiveSupplier(connection, input.supplierId);
+    if (input.supplierId !== null) await ensureActiveSupplier(connection, input.supplierId);
     const [oldItems] = await connection.execute<Array<RowDataPacket & {
       product_id: number | null; sku_snapshot: string; name_snapshot: string; requested_quantity: string;
       unit_cost: string; tax_rate: string; line_subtotal: string; discount_amount: string; tax_amount: string; line_total: string;
@@ -490,7 +567,9 @@ export async function updatePurchaseRequest(
       [id],
     );
     const existingProductIds = new Set(oldItems.flatMap((item) => item.product_id === null ? [] : [item.product_id]));
-    const lines = await loadProductSnapshots(connection, input.items, existingProductIds);
+    const lines = await loadProductSnapshots(
+      connection, input.items, existingProductIds, request.request_type !== "manual_order",
+    );
     const order = isAdminEditable
       ? await syncApprovedPurchaseOrder(connection, id, input.supplierId, input.notes, lines)
       : null;
@@ -552,15 +631,17 @@ export async function approvePurchaseRequest(
   requireAdmin(user);
   return withTransaction(async (connection) => {
     const [requests] = await connection.execute<Array<RowDataPacket & {
-      id: number; request_number: string; branch_id: number; supplier_id: number; requested_by: number; status: string; notes: string | null;
+      id: number; request_number: string; request_type: string; branch_id: number; supplier_id: number | null;
+      requested_by: number; status: string; notes: string | null;
     }>>(
-      `SELECT id, request_number, branch_id, supplier_id, requested_by, status, notes
+      `SELECT id, request_number, request_type, branch_id, supplier_id, requested_by, status, notes
        FROM purchase_requests WHERE id = ? FOR UPDATE`,
       [id],
     );
     const request = requests[0];
     if (!request) throw new HttpError(404, "Purchase request not found.");
     if (request.status !== "pending_approval") throw new HttpError(409, "Only pending purchase requests can be approved.");
+    if (request.requested_by === user.id) throw new HttpError(403, "You cannot approve an order you submitted.");
     const [items] = await connection.execute<Array<RowDataPacket & {
       product_id: number | null; requested_quantity: string; unit_cost: string;
     }>>(
@@ -571,33 +652,47 @@ export async function approvePurchaseRequest(
     if (!items.length || items.some((item) => item.product_id === null)) {
       throw new HttpError(409, "The request contains a product that is no longer available.");
     }
-    const [orderResult] = await connection.execute(
-      `INSERT INTO purchase_orders
-         (branch_id, supplier_id, order_number, status, notes, created_by, purchase_request_id)
-       VALUES (?, ?, ?, 'ordered', ?, ?, ?)`,
-      [request.branch_id, request.supplier_id,
-        `PO-${new Date().toISOString().slice(0, 10).replaceAll("-", "")}-${randomUUID().slice(0, 8).toUpperCase()}`,
-        [request.request_number, request.notes].filter(Boolean).join(" — ").slice(0, 1000) || null,
-        user.id, request.id],
-    );
-    const orderId = (orderResult as ResultSetHeader).insertId;
-    const [orders] = await connection.execute<Array<RowDataPacket & { order_number: string }>>(
-      "SELECT order_number FROM purchase_orders WHERE id = ?",
-      [orderId],
-    );
-    for (const item of items) {
-      await connection.execute(
-        `INSERT INTO purchase_order_items (purchase_order_id, product_id, quantity_ordered, unit_cost)
-         VALUES (?, ?, ?, ?)`,
-        [orderId, item.product_id, item.requested_quantity, item.unit_cost],
+    let orderId: number;
+    let orderNumber: string;
+    if (request.request_type === "manual_order") {
+      const [orders] = await connection.execute<Array<RowDataPacket & {
+        id: number; order_number: string; status: string;
+      }>>(
+        "SELECT id, order_number, status FROM purchase_orders WHERE purchase_request_id = ? FOR UPDATE",
+        [id],
       );
+      if (!orders[0] || orders[0].status !== "pending_approval") {
+        throw new HttpError(409, "The manual order is no longer pending approval.");
+      }
+      orderId = orders[0].id;
+      orderNumber = orders[0].order_number;
+      await connection.execute("UPDATE purchase_orders SET status = 'approved' WHERE id = ?", [orderId]);
+    } else {
+      orderNumber = `PO-${new Date().toISOString().slice(0, 10).replaceAll("-", "")}-${randomUUID().slice(0, 8).toUpperCase()}`;
+      const [orderResult] = await connection.execute(
+        `INSERT INTO purchase_orders
+           (branch_id, supplier_id, order_number, status, notes, created_by, purchase_request_id)
+         VALUES (?, ?, ?, 'ordered', ?, ?, ?)`,
+        [request.branch_id, request.supplier_id, orderNumber,
+          [request.request_number, request.notes].filter(Boolean).join(" — ").slice(0, 1000) || null,
+          user.id, request.id],
+      );
+      orderId = (orderResult as ResultSetHeader).insertId;
+      for (const item of items) {
+        await connection.execute(
+          `INSERT INTO purchase_order_items (purchase_order_id, product_id, quantity_ordered, unit_cost)
+           VALUES (?, ?, ?, ?)`,
+          [orderId, item.product_id, item.requested_quantity, item.unit_cost],
+        );
+      }
     }
+    const requestStatus = request.request_type === "manual_order" ? "approved" : "ordered";
     await connection.execute(
       `UPDATE purchase_requests
-       SET status = 'ordered', reviewed_by = ?, reviewed_at = UTC_TIMESTAMP(3), rejection_reason = NULL,
+       SET status = ?, reviewed_by = ?, reviewed_at = UTC_TIMESTAMP(3), rejection_reason = NULL,
            admin_comments = COALESCE(?, admin_comments)
        WHERE id = ?`,
-      [user.id, input.comments || null, id],
+      [requestStatus, user.id, input.comments || null, id],
     );
     await connection.execute(
       `INSERT INTO purchase_approvals (request_id, purchase_order_id, approver_id, decision, comments)
@@ -610,12 +705,12 @@ export async function approvePurchaseRequest(
     );
     await addUserNotification(
       connection, request.requested_by, id, "order_ready",
-      `Purchase order ${orders[0].order_number} is ready for receiving.`,
+      `Purchase order ${orderNumber} is ready for receiving.`,
     );
     await writePurchaseAudit(connection, user.id, "request.approved", id, orderId, {
-      requestNumber: request.request_number, orderNumber: orders[0].order_number, comments: input.comments || null,
+      requestNumber: request.request_number, orderNumber, comments: input.comments || null,
     });
-    return { id, status: "ordered", purchaseOrderId: orderId, orderNumber: orders[0].order_number };
+    return { id, status: requestStatus, purchaseOrderId: orderId, orderNumber };
   });
 }
 
@@ -627,14 +722,15 @@ export async function rejectPurchaseRequest(
   requireAdmin(user);
   return withTransaction(async (connection) => {
     const [requests] = await connection.execute<Array<RowDataPacket & {
-      id: number; request_number: string; requested_by: number; status: string;
+      id: number; request_number: string; requested_by: number; status: string; request_type: string;
     }>>(
-      "SELECT id, request_number, requested_by, status FROM purchase_requests WHERE id = ? FOR UPDATE",
+      "SELECT id, request_number, requested_by, status, request_type FROM purchase_requests WHERE id = ? FOR UPDATE",
       [id],
     );
     const request = requests[0];
     if (!request) throw new HttpError(404, "Purchase request not found.");
     if (request.status !== "pending_approval") throw new HttpError(409, "Only pending purchase requests can be rejected.");
+    if (request.requested_by === user.id) throw new HttpError(403, "You cannot reject an order you submitted.");
     await connection.execute(
       `UPDATE purchase_requests
        SET status = 'rejected', reviewed_by = ?, reviewed_at = UTC_TIMESTAMP(3), rejection_reason = ?
@@ -646,14 +742,25 @@ export async function rejectPurchaseRequest(
        VALUES (?, ?, 'rejected', ?)`,
       [id, user.id, input.reason],
     );
+    let orderId: number | null = null;
+    if (request.request_type === "manual_order") {
+      const [orders] = await connection.execute<Array<RowDataPacket & { id: number }>>(
+        "SELECT id FROM purchase_orders WHERE purchase_request_id = ? AND status = 'pending_approval' FOR UPDATE",
+        [id],
+      );
+      if (orders[0]) {
+        orderId = orders[0].id;
+        await connection.execute("UPDATE purchase_orders SET status = 'rejected' WHERE id = ?", [orderId]);
+      }
+    }
     await addUserNotification(
       connection, request.requested_by, id, "rejected",
       `Purchase request ${request.request_number} was rejected: ${input.reason}`,
     );
-    await writePurchaseAudit(connection, user.id, "request.rejected", id, null, {
+    await writePurchaseAudit(connection, user.id, "request.rejected", id, orderId, {
       requestNumber: request.request_number, reason: input.reason,
     });
-    return { id, status: "rejected", reason: input.reason };
+    return { id, status: "rejected", reason: input.reason, purchaseOrderId: orderId };
   });
 }
 
@@ -680,12 +787,14 @@ export async function cancelPurchaseRequest(id: number, user: AuthUser) {
     );
     let orderId: number | null = null;
     if (orders[0]) {
-      if (!isAdmin) throw new HttpError(403, "Only an administrator can cancel an approved purchase order.");
       const [received] = await connection.execute<Array<RowDataPacket & { count: number }>>(
         "SELECT COUNT(*) AS count FROM purchase_order_items WHERE purchase_order_id = ? AND quantity_received > 0",
         [orders[0].id],
       );
       if (Number(received[0]?.count ?? 0)) throw new HttpError(409, "An order with received goods cannot be cancelled.");
+      if (!isAdmin && (orders[0].status !== "pending_approval" || request.requested_by !== user.id)) {
+        throw new HttpError(403, "Only an administrator can cancel an approved purchase order.");
+      }
       await connection.execute("UPDATE purchase_orders SET status = 'cancelled' WHERE id = ?", [orders[0].id]);
       orderId = orders[0].id;
     }
@@ -706,12 +815,13 @@ export async function listPurchaseRequests(user: AuthUser) {
   const conditions = requestConditions(user);
   const [rows] = await pool.execute<Array<RequestRecord>>(
     `SELECT pr.id, pr.request_number, pr.branch_id, pr.supplier_id, s.name AS supplier_name,
-            pr.requested_by, u.name AS requester_name, pr.status, pr.notes, pr.subtotal, pr.discount, pr.tax, pr.total,
+            pr.requested_by, u.name AS requester_name, pr.request_type, pr.status, pr.notes,
+            pr.subtotal, pr.discount, pr.tax, pr.total,
             pr.submitted_at, pr.created_at, reviewer.name AS reviewed_by_name, pr.reviewed_at, pr.rejection_reason,
             COALESCE(pr.admin_comments, pa.comments) AS approval_comments, po.order_number,
             COUNT(DISTINCT pri.id) AS item_count, COALESCE(SUM(pri.requested_quantity), 0) AS requested_quantity
      FROM purchase_requests pr
-     JOIN suppliers s ON s.id = pr.supplier_id
+     LEFT JOIN suppliers s ON s.id = pr.supplier_id
      JOIN users u ON u.id = pr.requested_by
      LEFT JOIN users reviewer ON reviewer.id = pr.reviewed_by
      LEFT JOIN purchase_approvals pa ON pa.request_id = pr.id
@@ -731,6 +841,7 @@ export async function listPurchaseRequests(user: AuthUser) {
     requestedBy: row.requested_by,
     requester: row.requester_name,
     status: row.status,
+    requestType: row.request_type,
     notes: row.notes,
     subtotal: row.subtotal,
     discount: row.discount,
@@ -755,12 +866,13 @@ export async function getPurchaseRequest(id: number, user: AuthUser) {
   const values = user.roles.includes("admin") ? [id] : [id, user.id, user.branchId];
   const [requests] = await pool.execute<Array<RequestRecord>>(
     `SELECT pr.id, pr.request_number, pr.branch_id, pr.supplier_id, s.name AS supplier_name,
-            pr.requested_by, u.name AS requester_name, pr.status, pr.notes, pr.subtotal, pr.discount, pr.tax, pr.total,
+            pr.requested_by, u.name AS requester_name, pr.request_type, pr.status, pr.notes,
+            pr.subtotal, pr.discount, pr.tax, pr.total,
             pr.submitted_at, pr.created_at, reviewer.name AS reviewed_by_name, pr.reviewed_at, pr.rejection_reason,
             COALESCE(pr.admin_comments, pa.comments) AS approval_comments, po.order_number,
             0 AS item_count, '0' AS requested_quantity
      FROM purchase_requests pr
-     JOIN suppliers s ON s.id = pr.supplier_id
+     LEFT JOIN suppliers s ON s.id = pr.supplier_id
      JOIN users u ON u.id = pr.requested_by
      LEFT JOIN users reviewer ON reviewer.id = pr.reviewed_by
      LEFT JOIN purchase_approvals pa ON pa.request_id = pr.id
@@ -794,6 +906,7 @@ export async function getPurchaseRequest(id: number, user: AuthUser) {
       requestedBy: request.requested_by,
       requester: request.requester_name,
       status: request.status,
+      requestType: request.request_type,
       notes: request.notes,
       subtotal: request.subtotal,
       discount: request.discount,
