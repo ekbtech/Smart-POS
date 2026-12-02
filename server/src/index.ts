@@ -26,7 +26,8 @@ import {
   setStaffStatus, staffStatusSchema, updateRolePermissions, updateStaff, updateStaffSchema,
 } from "./staff.js";
 import {
-  deleteProduct, inactiveProductImportSchema, productSchema, registerProduct, updateProduct, updateProductSchema,
+  deleteProduct, inactiveProductImportSchema, listRecycleBinProducts, productSchema, purgeExpiredRecycleBinProducts,
+  registerProduct, restoreDeletedProduct, updateProduct, updateProductSchema,
 } from "./products.js";
 import {
   fetchProductImage, lookupRegistrationBarcode, productBarcodeLookupSchema, productImageImportSchema,
@@ -749,7 +750,7 @@ app.get("/api/products", authenticate, requireAnyModule("products", "pos"), asyn
          WHERE branch_id = ? AND expiry_date < CURDATE() AND quantity_remaining > 0
          GROUP BY product_id
        ) expired ON expired.product_id = p.id
-       WHERE (? = TRUE OR p.is_active = TRUE)`;
+       WHERE p.deleted_at IS NULL AND (? = TRUE OR p.is_active = TRUE)`;
     const filters = [
       "(? = '' OR catalogue.name LIKE CONCAT('%', ?, '%') OR catalogue.sku LIKE CONCAT('%', ?, '%') OR catalogue.barcode LIKE CONCAT('%', ?, '%'))",
       "(? = '' OR catalogue.category_name = ?)",
@@ -813,12 +814,26 @@ app.get("/api/products/categories", authenticate, requireModule("products"), asy
     const categories = await query<Array<{ name: string } & import("mysql2").RowDataPacket>>(
       `SELECT DISTINCT c.name FROM categories c
        JOIN products p ON p.category_id = c.id
-       WHERE p.is_active = TRUE ORDER BY c.name`,
+       WHERE p.is_active = TRUE AND p.deleted_at IS NULL ORDER BY c.name`,
     );
     res.json({ categories: categories.map((item) => item.name) });
   } catch (error) {
     next(error);
   }
+});
+
+app.get("/api/settings/recycle-bin", authenticate, requireRoles("admin"), async (_req, res, next) => {
+  try {
+    res.json({ products: await listRecycleBinProducts() });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/settings/recycle-bin/products/:id/restore", authenticate, requireRoles("admin"), (req, res, next) => {
+  const id = positiveId(req.params.id);
+  if (!id) { res.status(400).json({ error: "Invalid product ID." }); return; }
+  handleOperation(() => restoreDeletedProduct(id, req.user!), res, next);
 });
 
 app.post(
@@ -857,7 +872,7 @@ app.get("/api/products/:id/image", authenticate, requireAnyModule("products", "i
   if (!id) { res.status(400).json({ error: "Invalid product ID." }); return; }
   try {
     const [rows] = await pool.execute<Array<{ image_data: Buffer; image_mime_type: string } & import("mysql2").RowDataPacket>>(
-      "SELECT image_data, image_mime_type FROM products WHERE id = ?",
+      "SELECT image_data, image_mime_type FROM products WHERE id = ? AND deleted_at IS NULL",
       [id],
     );
     if (!rows[0]?.image_data || !rows[0].image_mime_type) {
@@ -926,7 +941,7 @@ app.put(
     }
     try {
       const [products] = await pool.execute<Array<{ id: number } & import("mysql2").RowDataPacket>>(
-        "SELECT id FROM products WHERE id = ? LIMIT 1",
+        "SELECT id FROM products WHERE id = ? AND deleted_at IS NULL LIMIT 1",
         [id],
       );
       if (!products[0]) { res.status(404).json({ error: "Product not found." }); return; }
@@ -951,7 +966,7 @@ app.post("/api/products/:id/image/import", authenticate, requireAnyModule("produ
   try {
     const { imageUrl } = productImageImportSchema.parse(req.body);
     const [products] = await pool.execute<Array<{ id: number } & import("mysql2").RowDataPacket>>(
-      "SELECT id FROM products WHERE id = ? LIMIT 1",
+      "SELECT id FROM products WHERE id = ? AND deleted_at IS NULL LIMIT 1",
       [id],
     );
     if (!products[0]) { res.status(404).json({ error: "Product not found." }); return; }
@@ -975,7 +990,7 @@ app.delete("/api/products/:id/image", authenticate, requireAnyModule("products",
   if (!id) { res.status(400).json({ error: "Invalid product ID." }); return; }
   try {
     const [result] = await pool.execute(
-      "UPDATE products SET image_data = NULL, image_mime_type = NULL WHERE id = ?",
+      "UPDATE products SET image_data = NULL, image_mime_type = NULL WHERE id = ? AND deleted_at IS NULL",
       [id],
     );
     if ((result as import("mysql2").ResultSetHeader).affectedRows === 0) {
@@ -1914,8 +1929,17 @@ const scheduledBackupTimer = setInterval(() => {
   });
 }, 60 * 60 * 1000);
 scheduledBackupTimer.unref();
+const recycleBinCleanupTimer = setInterval(() => {
+  void purgeExpiredRecycleBinProducts().catch((error: unknown) => {
+    console.error("Recycle-bin expiration cleanup failed.", error);
+  });
+}, 5 * 60 * 1000);
+recycleBinCleanupTimer.unref();
 void runScheduledDatabaseBackup().catch((error: unknown) => {
   console.error("Scheduled database backup startup check failed.", error);
+});
+void purgeExpiredRecycleBinProducts().catch((error: unknown) => {
+  console.error("Recycle-bin expiration startup cleanup failed.", error);
 });
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {

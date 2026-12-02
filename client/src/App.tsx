@@ -144,9 +144,11 @@ const settingsSections = [
   { module: "price_history", path: "/settings/price-history", label: "Price History" },
   { module: "backups", path: "/settings/backups", label: "Backups" },
   { module: "sync_monitor", path: "/settings/offline-sync", label: "Offline Sync" },
+  { module: "recycle_bin", path: "/settings/recycle-bin", label: "Recycle Bin" },
 ] as const;
 
 function canAccessSettingsSection(user: User, module: string): boolean {
+  if (module === "recycle_bin") return user.roles.includes("admin");
   return user.modules?.includes(module) === true
     && (module !== "permissions" || user.roles.includes("admin"));
 }
@@ -164,7 +166,7 @@ function getLandingPath(user: User): string {
     reports: "/reports",
     notifications: "/settings/notifications", permissions: "/settings/user-management",
     price_history: "/settings/price-history", backups: "/settings/backups",
-    sync_monitor: "/settings/offline-sync",
+    sync_monitor: "/settings/offline-sync", recycle_bin: "/settings/recycle-bin",
   };
   if (user.roles.includes("cashier")) {
     return user.modules?.includes("pos") ? "/pos" : "/access-denied";
@@ -513,6 +515,7 @@ function AuthenticatedApp() {
           <Route path="price-history" element={<PermissionRoute module="price_history" user={me.data}><PriceHistoryPage /></PermissionRoute>} />
           <Route path="backups" element={<PermissionRoute module="backups" user={me.data}><BackupsPage /></PermissionRoute>} />
           <Route path="offline-sync" element={<PermissionRoute module="sync_monitor" user={me.data}><OfflineSyncPage /></PermissionRoute>} />
+          <Route path="recycle-bin" element={<AdminRoleRoute user={me.data}><RecycleBinPage /></AdminRoleRoute>} />
         </Route>
         <Route path="/staff" element={<Navigate to="/settings/user-management" replace />} />
         <Route path="/notifications" element={<Navigate to="/settings/notifications" replace />} />
@@ -530,6 +533,11 @@ function AuthenticatedApp() {
 
 function AdminPermissionRoute({ user, children }: { user: User; children: ReactNode }) {
   if (user.roles.includes("admin") && user.modules?.includes("permissions")) return <>{children}</>;
+  return <AccessDeniedPage />;
+}
+
+function AdminRoleRoute({ user, children }: { user: User; children: ReactNode }) {
+  if (user.roles.includes("admin")) return <>{children}</>;
   return <AccessDeniedPage />;
 }
 
@@ -721,6 +729,7 @@ function AppShell({ user }: { user: User }) {
     "/customers": "Business Partners", "/shifts": "Cashier shifts", "/expenses": "Expenses", "/sales": "Sales & returns",
     "/settings": "Settings", "/settings/notifications": "Settings", "/settings/user-management": "Settings",
     "/settings/price-history": "Settings", "/settings/backups": "Settings", "/settings/offline-sync": "Settings",
+    "/settings/recycle-bin": "Settings",
     "/staff": "Settings", "/notifications": "Settings", "/price-history": "Settings", "/backups": "Settings",
     "/sync-monitor": "Settings", "/reports": "Reports", "/cashier-monitor": "Live cashiers",
     "/mpesa-payments": "M-Pesa Payments",
@@ -904,6 +913,7 @@ function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
   const query = useQueryClient();
   const navigate = useNavigate();
   const location = useLocation();
+  const isAdmin = user.roles.includes("admin");
   const canManage = user.roles.some((role) => ["admin", "manager", "inventory_manager"].includes(role));
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("");
@@ -1406,12 +1416,15 @@ function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
   const deleteProduct = useMutation({
     mutationFn: (id: number) => api.delete(`/products/${id}`),
     onSuccess: () => {
-      setSuccess("Product permanently deleted.");
+      setSuccess("Product moved to the Recycle Bin. It can be restored for 30 days.");
       void query.invalidateQueries({ queryKey: ["products"] });
       void query.invalidateQueries({ queryKey: ["inventory-summary"] });
       void query.invalidateQueries({ queryKey: ["product-categories"] });
       void query.invalidateQueries({ queryKey: ["dashboard"] });
       void query.invalidateQueries({ queryKey: ["reports"] });
+      void query.invalidateQueries({ queryKey: ["recycle-bin"] });
+      void query.invalidateQueries({ queryKey: ["inventory"] });
+      void query.invalidateQueries({ queryKey: ["inventory-expiry"] });
     },
     onError: (error) => setFormError(getErrorMessage(error)),
   });
@@ -1718,10 +1731,13 @@ function ProductsPage({ user, mode }: { user: User; mode: "add" | "list" }) {
                   <button
                     className="small-action small-action-danger"
                     type="button"
-                    disabled={deleteProduct.isPending || stock > 0}
-                    title={stock > 0 ? "Products with stock cannot be deleted." : "Permanently delete this product."}
+                    disabled={deleteProduct.isPending || (stock > 0 && !isAdmin)}
+                    title={stock > 0 && !isAdmin ? "Products with stock can only be deleted by an administrator." : "Move this product to the Recycle Bin."}
                     onClick={() => {
-                      if (window.confirm(`Permanently delete ${product.name}? This cannot be undone. Products with transaction or stock history cannot be deleted; archive them instead.`)) {
+                      const confirmation = isAdmin
+                        ? `Move ${product.name} to the Recycle Bin? Its stock and purchase history, plus entire sales containing it (including other items, payments, and refunds), will be permanently deleted after 30 days unless restored. Resolve pending payments and open stock or purchase operations first.`
+                        : `Move ${product.name} to the Recycle Bin? Products with stock or transaction history require administrator approval.`;
+                      if (window.confirm(confirmation)) {
                         setFormError("");
                         deleteProduct.mutate(product.id);
                       }
@@ -3186,6 +3202,71 @@ function OfflineSyncPage() {
             <span key="status" className={`enterprise-status ${row.status === "synced" ? "success" : row.status === "failed" ? "danger" : "warning"}`}>{row.status.toUpperCase()}</span>,
             row.receiptNumber || "—", row.attempts, new Date(row.createdAt).toLocaleString("en-KE")])}
         /> : <EmptyState title="No offline transactions" detail="Pending offline sales will appear here." />}
+    </section>
+  </EnterprisePageShell>;
+}
+
+function RecycleBinPage() {
+  const query = useQueryClient();
+  const [notice, setNotice] = useState("");
+  const recycleBin = useQuery({
+    queryKey: ["recycle-bin"],
+    queryFn: async () => (await api.get<{ products: Array<{
+      id: number; sku: string; name: string; category: string | null; deletedBy: string | null;
+      deletedAt: string; expiresAt: string;
+    }> }>("/settings/recycle-bin")).data.products,
+  });
+  const restore = useMutation({
+    mutationFn: ({ id }: { id: number; name: string }) => api.post(`/settings/recycle-bin/products/${id}/restore`),
+    onSuccess: (_response, product) => {
+      setNotice(`${product.name} restored to the product catalogue.`);
+      void query.invalidateQueries({ queryKey: ["recycle-bin"] });
+      void query.invalidateQueries({ queryKey: ["products"] });
+      void query.invalidateQueries({ queryKey: ["product-categories"] });
+      void query.invalidateQueries({ queryKey: ["inventory-summary"] });
+      void query.invalidateQueries({ queryKey: ["inventory"] });
+      void query.invalidateQueries({ queryKey: ["inventory-expiry"] });
+      void query.invalidateQueries({ queryKey: ["dashboard"] });
+      void query.invalidateQueries({ queryKey: ["reports"] });
+    },
+  });
+  const products = recycleBin.data ?? [];
+  return <EnterprisePageShell
+    title="Recycle Bin"
+    eyebrow="RECENTLY DELETED"
+    actions={<button className="button button-light" type="button" onClick={() => void recycleBin.refetch()}><RefreshCw size={15} /> Refresh</button>}
+  >
+    <section className="panel enterprise-summary-panel">
+      <div className="panel-heading"><div><div className="eyebrow">30-DAY RETENTION</div><h2>Restore before expiry</h2></div></div>
+      <p>Deleted products and their linked history remain here for 30 days. Restore them before expiry; after that, affected sales and stock history are permanently removed. Audit logs are retained.</p>
+    </section>
+    {notice && <div role="status" className="success-banner">{notice}</div>}
+    {restore.isError && <ErrorBanner message={getErrorMessage(restore.error)} onRetry={() => restore.reset()} />}
+    <section className="panel enterprise-table-panel">
+      <div className="panel-heading"><div><div className="eyebrow">DELETED PRODUCTS</div><h2>Recoverable items</h2></div><span className="count-badge">{products.length}</span></div>
+      {recycleBin.isPending ? <LoadingRows /> : recycleBin.isError
+        ? <ErrorBanner message={getErrorMessage(recycleBin.error)} onRetry={() => void recycleBin.refetch()} />
+        : products.length ? <EnterpriseTable
+          columns={["Product", "SKU", "Category", "Deleted by", "Deleted", "Permanent deletion", "Action"]}
+          rows={products.map((product) => [
+            <strong key="name">{product.name}</strong>,
+            product.sku,
+            product.category || "—",
+            product.deletedBy || "System",
+            new Date(product.deletedAt).toLocaleString("en-KE"),
+            new Date(product.expiresAt).toLocaleString("en-KE"),
+            <button
+              key="restore"
+              className="small-action"
+              type="button"
+              disabled={restore.isPending}
+              onClick={() => {
+                setNotice("");
+                restore.mutate({ id: product.id, name: product.name });
+              }}
+            >Restore</button>,
+          ])}
+        /> : <EmptyState title="Recycle Bin is empty" detail="Deleted products will remain recoverable here for 30 days." />}
     </section>
   </EnterprisePageShell>;
 }

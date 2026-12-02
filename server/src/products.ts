@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { withTransaction } from "./db.js";
+import type { PoolConnection } from "mysql2/promise";
+import { pool, withTransaction } from "./db.js";
 import type { AuthUser } from "./auth.js";
 import { HttpError } from "./errors.js";
 
@@ -111,7 +112,7 @@ export async function updateProduct(id: number, input: z.infer<typeof updateProd
       const [products] = await connection.execute<Array<{
         id: number; is_active: number; purchase_price: string | null; selling_price: string;
       } & import("mysql2").RowDataPacket>>(
-        "SELECT id, is_active, purchase_price, selling_price FROM products WHERE id = ? FOR UPDATE",
+        "SELECT id, is_active, purchase_price, selling_price FROM products WHERE id = ? AND deleted_at IS NULL FOR UPDATE",
         [id],
       );
       if (!products[0]) throw new HttpError(404, "Product not found.");
@@ -198,39 +199,328 @@ export async function updateProduct(id: number, input: z.infer<typeof updateProd
   }
 }
 
+const RECYCLE_RETENTION_DAYS = 30;
+const DELETE_BATCH_SIZE = 500;
+
+async function assertNoOpenProductWork(connection: PoolConnection, id: number): Promise<void> {
+  const [pendingPayments] = await connection.execute<Array<{ id: string } & import("mysql2").RowDataPacket>>(
+    `SELECT id FROM mpesa_payment_requests
+     WHERE JSON_CONTAINS(reservations, JSON_OBJECT('productId', ?))
+       AND status IN ('created', 'requesting', 'pending', 'verifying', 'paid_pending_confirmation', 'confirming', 'unknown')
+     LIMIT 1 FOR UPDATE`,
+    [id],
+  );
+  if (pendingPayments[0]) throw new HttpError(409, "Resolve the pending M-Pesa payment before deleting this product.");
+
+  const [syncingSales] = await connection.execute<Array<{ id: number } & import("mysql2").RowDataPacket>>(
+    `SELECT id FROM offline_sale_sync
+     WHERE JSON_CONTAINS(payload, JSON_OBJECT('productId', ?), '$.items')
+       AND status IN ('pending', 'syncing')
+     LIMIT 1 FOR UPDATE`,
+    [id],
+  );
+  if (syncingSales[0]) throw new HttpError(409, "Resolve the pending offline sale before deleting this product.");
+
+  const [pendingSales] = await connection.execute<Array<{ id: number } & import("mysql2").RowDataPacket>>(
+    `SELECT s.id FROM sales s
+     JOIN sale_items si ON si.sale_id = s.id
+     WHERE si.product_id = ? AND s.status = 'pending_payment'
+     LIMIT 1 FOR UPDATE`,
+    [id],
+  );
+  if (pendingSales[0]) throw new HttpError(409, "Resolve pending sales and payments before deleting this product.");
+
+  const [openOrders] = await connection.execute<Array<{ id: number } & import("mysql2").RowDataPacket>>(
+    `SELECT poi.id FROM purchase_order_items poi
+     JOIN purchase_orders po ON po.id = poi.purchase_order_id
+     WHERE poi.product_id = ? AND po.status IN ('draft', 'ordered', 'partially_received')
+     LIMIT 1 FOR UPDATE`,
+    [id],
+  );
+  if (openOrders[0]) throw new HttpError(409, "Complete or cancel open purchase orders before deleting this product.");
+
+  const [openTransfers] = await connection.execute<Array<{ id: number } & import("mysql2").RowDataPacket>>(
+    `SELECT ti.id FROM inventory_transfer_items ti
+     JOIN inventory_transfers t ON t.id = ti.transfer_id
+     WHERE ti.product_id = ? AND t.status IN ('draft', 'in_transit')
+     LIMIT 1 FOR UPDATE`,
+    [id],
+  );
+  if (openTransfers[0]) throw new HttpError(409, "Complete or cancel open inventory transfers before deleting this product.");
+
+  const [openStockTakes] = await connection.execute<Array<{ id: number } & import("mysql2").RowDataPacket>>(
+    `SELECT sti.id FROM stock_take_items sti
+     JOIN stock_takes st ON st.id = sti.stock_take_id
+     WHERE sti.product_id = ? AND st.status = 'draft'
+     LIMIT 1 FOR UPDATE`,
+    [id],
+  );
+  if (openStockTakes[0]) throw new HttpError(409, "Complete or cancel the open stock take before deleting this product.");
+
+  const [heldSales] = await connection.execute<Array<{ id: number } & import("mysql2").RowDataPacket>>(
+    `SELECT id FROM held_sales
+     WHERE JSON_CONTAINS(cart, JSON_OBJECT('productId', ?))
+     LIMIT 1 FOR UPDATE`,
+    [id],
+  );
+  if (heldSales[0]) throw new HttpError(409, "Retrieve or remove held sales containing this product before deleting it.");
+}
+
+async function hasProductHistory(connection: PoolConnection, id: number): Promise<boolean> {
+  const [rows] = await connection.execute<Array<{ has_history: number } & import("mysql2").RowDataPacket>>(
+    `SELECT
+       EXISTS(SELECT 1 FROM sale_items WHERE product_id = ?) OR
+       EXISTS(SELECT 1 FROM stock_movements WHERE product_id = ?) OR
+       EXISTS(SELECT 1 FROM purchase_order_items WHERE product_id = ?) OR
+       EXISTS(SELECT 1 FROM goods_received_items WHERE product_id = ?) OR
+       EXISTS(SELECT 1 FROM inventory_batches WHERE product_id = ?) OR
+       EXISTS(SELECT 1 FROM stock_take_items WHERE product_id = ?) OR
+       EXISTS(SELECT 1 FROM inventory_transfer_items WHERE product_id = ?) OR
+       EXISTS(SELECT 1 FROM refund_items WHERE product_id = ?) OR
+       EXISTS(SELECT 1 FROM product_price_history WHERE product_id = ?) AS has_history`,
+    Array.from({ length: 9 }, () => id),
+  );
+  return Boolean(rows[0]?.has_history);
+}
+
+async function purgeProductHistory(connection: PoolConnection, id: number): Promise<number> {
+  const [saleRows] = await connection.execute<Array<{ sale_id: number } & import("mysql2").RowDataPacket>>(
+    "SELECT sale_id FROM sale_items WHERE product_id = ? FOR UPDATE",
+    [id],
+  );
+  const saleIds = [...new Set(saleRows.map((row) => Number(row.sale_id)))];
+
+  for (let offset = 0; offset < saleIds.length; offset += DELETE_BATCH_SIZE) {
+    const batch = saleIds.slice(offset, offset + DELETE_BATCH_SIZE);
+    const placeholders = batch.map(() => "?").join(", ");
+    const saleFilter = `IN (${placeholders})`;
+
+    await connection.execute(
+      `DELETE FROM mpesa_c2b_payments
+       WHERE payment_request_id IN (SELECT id FROM mpesa_payment_requests WHERE sale_id ${saleFilter})`,
+      batch,
+    );
+    await connection.execute(
+      `DELETE FROM mpesa_callback_events
+       WHERE checkout_request_id IN (
+         SELECT checkout_request_id FROM mpesa_payment_requests WHERE sale_id ${saleFilter}
+       )`,
+      batch,
+    );
+    await connection.execute(`DELETE FROM mpesa_payment_requests WHERE sale_id ${saleFilter}`, batch);
+    await connection.execute(`DELETE FROM bank_transfer_verifications WHERE sale_id ${saleFilter}`, batch);
+    await connection.execute(`DELETE FROM offline_sale_sync WHERE sale_id ${saleFilter}`, batch);
+    await connection.execute(`DELETE FROM notifications WHERE sale_id ${saleFilter}`, batch);
+    await connection.execute(`DELETE FROM electronic_receipts WHERE sale_id ${saleFilter}`, batch);
+    await connection.execute(`DELETE FROM sale_payments WHERE sale_id ${saleFilter}`, batch);
+    await connection.execute(
+      `DELETE FROM refund_items
+       WHERE refund_id IN (SELECT id FROM refunds WHERE sale_id ${saleFilter})`,
+      batch,
+    );
+    await connection.execute(`DELETE FROM refunds WHERE sale_id ${saleFilter}`, batch);
+    await connection.execute(`DELETE FROM stock_movements WHERE sale_id ${saleFilter}`, batch);
+    await connection.execute(
+      `DELETE FROM sale_item_batches
+       WHERE sale_item_id IN (SELECT id FROM sale_items WHERE sale_id ${saleFilter})`,
+      batch,
+    );
+    await connection.execute(`DELETE FROM sale_items WHERE sale_id ${saleFilter}`, batch);
+    await connection.execute(`DELETE FROM sales WHERE id ${saleFilter}`, batch);
+  }
+
+  await connection.execute(
+    `DELETE FROM mpesa_c2b_payments
+     WHERE payment_request_id IN (
+       SELECT id FROM mpesa_payment_requests
+       WHERE JSON_CONTAINS(reservations, JSON_OBJECT('productId', ?))
+     )`,
+    [id],
+  );
+  await connection.execute(
+    `DELETE FROM mpesa_callback_events
+     WHERE checkout_request_id IN (
+       SELECT checkout_request_id FROM mpesa_payment_requests
+       WHERE JSON_CONTAINS(reservations, JSON_OBJECT('productId', ?))
+     )`,
+    [id],
+  );
+  await connection.execute(
+    "DELETE FROM mpesa_payment_requests WHERE JSON_CONTAINS(reservations, JSON_OBJECT('productId', ?))",
+    [id],
+  );
+  await connection.execute(
+    "DELETE FROM held_sales WHERE JSON_CONTAINS(cart, JSON_OBJECT('productId', ?))",
+    [id],
+  );
+  await connection.execute(
+    "DELETE FROM offline_sale_sync WHERE JSON_CONTAINS(payload, JSON_OBJECT('productId', ?), '$.items')",
+    [id],
+  );
+  await connection.execute(
+    `DELETE FROM sale_item_batches
+     WHERE sale_item_id IN (SELECT id FROM sale_items WHERE product_id = ?)
+        OR inventory_batch_id IN (SELECT id FROM inventory_batches WHERE product_id = ?)`,
+    [id, id],
+  );
+  await connection.execute(
+    `DELETE FROM inventory_transfer_batches
+     WHERE transfer_item_id IN (SELECT id FROM inventory_transfer_items WHERE product_id = ?)
+        OR source_batch_id IN (SELECT id FROM inventory_batches WHERE product_id = ?)`,
+    [id, id],
+  );
+  await connection.execute("DELETE FROM goods_received_items WHERE product_id = ?", [id]);
+  await connection.execute("DELETE FROM purchase_order_items WHERE product_id = ?", [id]);
+  await connection.execute("DELETE FROM stock_take_items WHERE product_id = ?", [id]);
+  await connection.execute("DELETE FROM inventory_transfer_items WHERE product_id = ?", [id]);
+  await connection.execute("DELETE FROM stock_movements WHERE product_id = ?", [id]);
+  await connection.execute("DELETE FROM product_price_history WHERE product_id = ?", [id]);
+  await connection.execute("DELETE FROM inventory_batches WHERE product_id = ?", [id]);
+  await connection.execute("DELETE FROM inventory WHERE product_id = ?", [id]);
+  return saleIds.length;
+}
+
 export async function deleteProduct(id: number, user: AuthUser) {
-  try {
-    return await withTransaction(async (connection) => {
-      const [products] = await connection.execute<Array<{
-        id: number; sku: string; name: string;
-      } & import("mysql2").RowDataPacket>>(
-        "SELECT id, sku, name FROM products WHERE id = ? FOR UPDATE",
-        [id],
-      );
-      if (!products[0]) throw new HttpError(404, "Product not found.");
+  return withTransaction(async (connection) => {
+    const [products] = await connection.execute<Array<{
+      id: number; sku: string; name: string; is_active: number; deleted_at: Date | null;
+    } & import("mysql2").RowDataPacket>>(
+      "SELECT id, sku, name, is_active, deleted_at FROM products WHERE id = ? FOR UPDATE",
+      [id],
+    );
+    const product = products[0];
+    if (!product || product.deleted_at) throw new HttpError(404, "Product not found.");
 
-      const [inventory] = await connection.execute<Array<{
-        on_hand: string; reserved: string;
-      } & import("mysql2").RowDataPacket>>(
-        "SELECT on_hand, reserved FROM inventory WHERE product_id = ? FOR UPDATE",
-        [id],
-      );
-      if (inventory.some((row) => Number(row.on_hand) > 0 || Number(row.reserved) > 0)) {
-        throw new HttpError(409, "A product with on-hand or reserved stock cannot be deleted. Archive it instead.");
-      }
-
-      await connection.execute("DELETE FROM inventory WHERE product_id = ?", [id]);
-      await connection.execute("DELETE FROM products WHERE id = ?", [id]);
-      await connection.execute(
-        "INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details) VALUES (?, 'product.deleted', 'product', ?, ?)",
-        [user.id, String(id), JSON.stringify({ sku: products[0].sku, name: products[0].name })],
-      );
-      return { id, deleted: true };
-    });
-  } catch (error) {
-    if (error && typeof error === "object" && "code" in error && error.code === "ER_ROW_IS_REFERENCED_2") {
-      throw new HttpError(409, "This product has transaction or stock history and cannot be deleted. Archive it instead.");
+    const [inventory] = await connection.execute<Array<{
+      on_hand: string; reserved: string;
+    } & import("mysql2").RowDataPacket>>(
+      "SELECT on_hand, reserved FROM inventory WHERE product_id = ? FOR UPDATE",
+      [id],
+    );
+    if (!user.roles.includes("admin") && inventory.some((row) => Number(row.on_hand) > 0 || Number(row.reserved) > 0)) {
+      throw new HttpError(409, "A product with on-hand or reserved stock can only be deleted by an administrator.");
     }
-    throw error;
+    if (inventory.some((row) => Number(row.reserved) > 0)) {
+      throw new HttpError(409, "Resolve reserved stock before deleting this product.");
+    }
+
+    await assertNoOpenProductWork(connection, id);
+    if (!user.roles.includes("admin") && await hasProductHistory(connection, id)) {
+      throw new HttpError(409, "Products with transaction or stock history can only be deleted by an administrator.");
+    }
+
+    const [updated] = await connection.execute(
+      `UPDATE products
+       SET deleted_at = UTC_TIMESTAMP(3), deleted_by = ?, deleted_was_active = ?, is_active = FALSE
+       WHERE id = ? AND deleted_at IS NULL`,
+      [user.id, Boolean(product.is_active), id],
+    );
+    if ((updated as { affectedRows: number }).affectedRows !== 1) {
+      throw new HttpError(409, "The product was changed by another user. Refresh and try again.");
+    }
+    await connection.execute(
+      "INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details) VALUES (?, 'product.deleted', 'product', ?, ?)",
+      [user.id, String(id), JSON.stringify({ sku: product.sku, name: product.name })],
+    );
+    return { id, deleted: true };
+  });
+}
+
+export async function listRecycleBinProducts() {
+  const [rows] = await pool.execute<Array<{
+    id: number; sku: string; name: string; category_name: string | null; deleted_by_name: string | null;
+    deleted_at: string; expires_at: string;
+  } & import("mysql2").RowDataPacket>>(
+    `SELECT p.id, p.sku, p.name, c.name AS category_name, u.name AS deleted_by_name,
+            DATE_FORMAT(p.deleted_at, '%Y-%m-%dT%H:%i:%s.000Z') AS deleted_at,
+            DATE_FORMAT(DATE_ADD(p.deleted_at, INTERVAL 30 DAY), '%Y-%m-%dT%H:%i:%s.000Z') AS expires_at
+     FROM products p
+     LEFT JOIN categories c ON c.id = p.category_id
+     LEFT JOIN users u ON u.id = p.deleted_by
+     WHERE p.deleted_at > UTC_TIMESTAMP(3) - INTERVAL ${RECYCLE_RETENTION_DAYS} DAY
+     ORDER BY p.deleted_at DESC LIMIT 500`,
+  );
+  return rows.map((row) => ({
+    id: row.id,
+    sku: row.sku,
+    name: row.name,
+    category: row.category_name,
+    deletedBy: row.deleted_by_name,
+    deletedAt: row.deleted_at,
+    expiresAt: row.expires_at,
+  }));
+}
+
+export async function restoreDeletedProduct(id: number, user: AuthUser) {
+  return withTransaction(async (connection) => {
+    const [products] = await connection.execute<Array<{
+      id: number; sku: string; name: string; can_restore: number;
+    } & import("mysql2").RowDataPacket>>(
+      `SELECT id, sku, name,
+              (deleted_at > UTC_TIMESTAMP(3) - INTERVAL ${RECYCLE_RETENTION_DAYS} DAY) AS can_restore
+       FROM products WHERE id = ? AND deleted_at IS NOT NULL FOR UPDATE`,
+      [id],
+    );
+    const product = products[0];
+    if (!product) throw new HttpError(404, "Deleted product not found.");
+    if (!product.can_restore) {
+      throw new HttpError(410, "This product has expired from the recycle bin and can no longer be restored.");
+    }
+
+    await connection.execute(
+      `UPDATE products
+       SET deleted_at = NULL, deleted_by = NULL, is_active = COALESCE(deleted_was_active, FALSE),
+           deleted_was_active = NULL
+       WHERE id = ? AND deleted_at IS NOT NULL`,
+      [id],
+    );
+    await connection.execute(
+      "INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details) VALUES (?, 'product.restored', 'product', ?, ?)",
+      [user.id, String(id), JSON.stringify({ sku: product.sku, name: product.name })],
+    );
+    return { id, restored: true };
+  });
+}
+
+let expiredProductCleanupRunning = false;
+
+export async function purgeExpiredRecycleBinProducts(): Promise<number> {
+  if (expiredProductCleanupRunning) return 0;
+  expiredProductCleanupRunning = true;
+  try {
+    const [expiredProducts] = await pool.execute<Array<{
+      id: number;
+    } & import("mysql2").RowDataPacket>>(
+      `SELECT id FROM products
+       WHERE deleted_at <= UTC_TIMESTAMP(3) - INTERVAL ${RECYCLE_RETENTION_DAYS} DAY
+       ORDER BY deleted_at LIMIT 50`,
+    );
+    let purgedCount = 0;
+    for (const candidate of expiredProducts) {
+      const purged = await withTransaction(async (connection) => {
+        const [products] = await connection.execute<Array<{
+          id: number; sku: string; name: string;
+        } & import("mysql2").RowDataPacket>>(
+          `SELECT id, sku, name FROM products
+           WHERE id = ? AND deleted_at <= UTC_TIMESTAMP(3) - INTERVAL ${RECYCLE_RETENTION_DAYS} DAY
+           FOR UPDATE`,
+          [candidate.id],
+        );
+        const product = products[0];
+        if (!product) return false;
+
+        const deletedSales = await purgeProductHistory(connection, product.id);
+        await connection.execute("DELETE FROM products WHERE id = ?", [product.id]);
+        await connection.execute(
+          "INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details) VALUES (NULL, 'product.purged', 'product', ?, ?)",
+          [String(product.id), JSON.stringify({ sku: product.sku, name: product.name, deletedSales })],
+        );
+        return true;
+      });
+      if (purged) purgedCount += 1;
+    }
+    return purgedCount;
+  } finally {
+    expiredProductCleanupRunning = false;
   }
 }

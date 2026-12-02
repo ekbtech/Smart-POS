@@ -243,7 +243,7 @@ export async function getInventorySummary(branchId: number) {
 export async function adjustInventory(input: z.infer<typeof adjustmentSchema>, user: OperationUser) {
   return withTransaction(async (connection) => {
     const [products] = await connection.execute<Array<RowDataPacket & { id: number; name: string }>>(
-      "SELECT id, name FROM products WHERE id = ? AND is_active = TRUE",
+      "SELECT id, name FROM products WHERE id = ? AND is_active = TRUE AND deleted_at IS NULL FOR UPDATE",
       [input.productId],
     );
     if (!products[0]) throw new HttpError(404, "Product not found.");
@@ -411,6 +411,7 @@ export async function listExpiryBatches(branchId: number, days: number) {
             b.quantity_remaining, p.unit
      FROM inventory_batches b JOIN products p ON p.id = b.product_id
      WHERE b.branch_id = ? AND b.quantity_remaining > 0
+       AND p.deleted_at IS NULL
        AND b.expiry_date IS NOT NULL
        AND b.expiry_date < DATE_ADD(CURDATE(), INTERVAL ? DAY)
      ORDER BY b.expiry_date, p.name LIMIT 500`,
@@ -459,10 +460,10 @@ export async function getStockTake(id: number, branchId: number) {
 
 export async function createStockTake(input: z.infer<typeof stockTakeSchema>, user: OperationUser) {
   return withTransaction(async (connection) => {
-    const [countRows] = await connection.execute<Array<RowDataPacket & { total: number }>>(
-      "SELECT COUNT(*) AS total FROM products WHERE is_active = TRUE",
+    const [activeProducts] = await connection.execute<Array<RowDataPacket & { id: number }>>(
+      "SELECT id FROM products WHERE is_active = TRUE AND deleted_at IS NULL FOR UPDATE",
     );
-    if (Number(countRows[0]?.total ?? 0) > 5000) {
+    if (activeProducts.length > 5000) {
       throw new HttpError(422, "A stock take cannot include more than 5,000 active products.");
     }
     const reference = `ST-${new Date().toISOString().slice(0, 10).replaceAll("-", "")}-${randomUUID().slice(0, 6).toUpperCase()}`;
@@ -475,7 +476,7 @@ export async function createStockTake(input: z.infer<typeof stockTakeSchema>, us
       `INSERT INTO stock_take_items (stock_take_id, product_id, expected_quantity)
        SELECT ?, p.id, COALESCE(i.on_hand, 0)
        FROM products p LEFT JOIN inventory i ON i.product_id = p.id AND i.branch_id = ?
-       WHERE p.is_active = TRUE`,
+       WHERE p.is_active = TRUE AND p.deleted_at IS NULL`,
       [id, user.branchId],
     );
     await writeAudit(connection, user.id, "stock_take.created", "stock_take", id, { reference, title: input.title });
@@ -632,7 +633,7 @@ export async function createInventoryTransfer(input: z.infer<typeof inventoryTra
     const productIds = input.items.map((item) => item.productId);
     const placeholders = productIds.map(() => "?").join(", ");
     const [products] = await connection.execute<Array<RowDataPacket & { id: number }>>(
-      `SELECT id FROM products WHERE is_active = TRUE AND id IN (${placeholders})`,
+      `SELECT id FROM products WHERE is_active = TRUE AND deleted_at IS NULL AND id IN (${placeholders}) FOR UPDATE`,
       productIds,
     );
     if (products.length !== productIds.length) throw new HttpError(404, "One or more products are unavailable.");
@@ -906,7 +907,7 @@ export async function createPurchaseOrder(input: z.infer<typeof purchaseOrderSch
     const id = (result as { insertId: number }).insertId;
     for (const item of input.items) {
       const [products] = await connection.execute<Array<RowDataPacket & { id: number }>>(
-        "SELECT id FROM products WHERE id = ? AND is_active = TRUE",
+        "SELECT id FROM products WHERE id = ? AND is_active = TRUE AND deleted_at IS NULL FOR UPDATE",
         [item.productId],
       );
       if (!products[0]) throw new HttpError(404, `Product ${item.productId} not found.`);
