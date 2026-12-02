@@ -14,6 +14,7 @@ vi.mock("./db.js", () => ({
 import {
   approvePurchaseRequest, calculatePurchaseRequestTotals, createManualDraftOrder,
   createManualDraftOrderSchema, createPurchaseRequest, createPurchaseRequestSchema, rejectPurchaseRequestSchema,
+  listPurchaseRequests, submitPurchaseRequest,
 } from "./purchase-requests.js";
 
 const cashier: AuthUser = {
@@ -49,6 +50,9 @@ describe("purchase request calculations", () => {
     expect(createPurchaseRequestSchema.safeParse({
       supplierId: 4, items: [validLine, validLine],
     }).success).toBe(false);
+    expect(createManualDraftOrderSchema.safeParse({
+      status: "draft", items: [validLine],
+    }).success).toBe(true);
     expect(rejectPurchaseRequestSchema.safeParse({ reason: " " }).success).toBe(false);
     expect(createManualDraftOrderSchema.safeParse({
       items: [{ productId: 12, quantity: "1", unitCost: "0" }],
@@ -124,6 +128,64 @@ describe("purchase request persistence", () => {
     )).toBe(true);
     expect(executeMock.mock.calls.some(([sql]) => /inventory|stock_movements/i.test(String(sql)))).toBe(false);
     expect(executeMock.mock.calls.some(([sql]) => String(sql).includes("purchase_request_notifications"))).toBe(true);
+  });
+
+  it("saves a manual draft without creating an approval order or notifying administrators", async () => {
+    const result = await createManualDraftOrder({
+      status: "draft",
+      supplierId: null,
+      notes: "Save for later",
+      items: [{ productId: 12, quantity: "2", unitCost: "10.00" }],
+    }, cashier);
+
+    expect(result).toMatchObject({
+      id: 31, purchaseOrderId: null, status: "draft", subtotal: "20.00", total: "20.00",
+    });
+    expect(executeMock.mock.calls.some(([sql, params]) =>
+      String(sql).startsWith("INSERT INTO purchase_requests")
+        && Array.isArray(params) && params.includes("draft"),
+    )).toBe(true);
+    expect(executeMock.mock.calls.some(([sql]) => String(sql).startsWith("INSERT INTO purchase_orders"))).toBe(false);
+    expect(executeMock.mock.calls.some(([sql]) => String(sql).includes("purchase_request_notifications"))).toBe(false);
+    expect(executeMock.mock.calls.some(([sql]) => /inventory|stock_movements/i.test(String(sql)))).toBe(false);
+  });
+
+  it("keeps unsubmitted manual drafts out of the administrator approval list", async () => {
+    executeMock.mockResolvedValueOnce([[], []]);
+
+    await expect(listPurchaseRequests(admin)).resolves.toEqual([]);
+
+    expect(executeMock).toHaveBeenCalledWith(
+      expect.stringContaining("NOT (pr.request_type = 'manual_order' AND pr.status = 'draft')"),
+      [],
+    );
+  });
+
+  it("submits a saved manual draft into approvals without changing inventory", async () => {
+    executeMock.mockImplementation(async (sql: string) => {
+      if (sql.startsWith("SELECT id, request_number, request_type, branch_id, requested_by")) {
+        return [[{
+          id: 31, request_number: "PO-20261202-ABC12345", request_type: "manual_order", branch_id: 3,
+          supplier_id: null, requested_by: 8, status: "draft", notes: "Save for later",
+        }], []];
+      }
+      if (sql.startsWith("SELECT product_id, requested_quantity, unit_cost")) {
+        return [[{ product_id: 12, requested_quantity: "2.000", unit_cost: "10.00" }], []];
+      }
+      if (sql.startsWith("INSERT INTO purchase_orders")) return [{ insertId: 91 }, []];
+      if (sql.startsWith("SELECT DISTINCT u.id")) return [[{ id: 1 }], []];
+      return [{ affectedRows: 1 }, []];
+    });
+
+    await expect(submitPurchaseRequest(31, cashier)).resolves.toMatchObject({
+      id: 31, status: "pending_approval", purchaseOrderId: 91, orderNumber: "PO-20261202-ABC12345",
+    });
+    expect(executeMock.mock.calls.some(([sql]) => String(sql).startsWith("INSERT INTO purchase_order_items"))).toBe(true);
+    expect(executeMock.mock.calls.some(([sql]) =>
+      String(sql).includes("UPDATE purchase_requests SET status = 'pending_approval'"),
+    )).toBe(true);
+    expect(executeMock.mock.calls.some(([sql]) => String(sql).includes("purchase_request_notifications"))).toBe(true);
+    expect(executeMock.mock.calls.some(([sql]) => /inventory|stock_movements/i.test(String(sql)))).toBe(false);
   });
 
   it("creates an official order on administrator approval without receiving stock", async () => {

@@ -8,7 +8,7 @@ import {
 import type { BrowserMultiFormatReader } from "@zxing/browser";
 import { lazy, Suspense, useMemo, useRef, useState } from "react";
 import { useEffect } from "react";
-import { Link, Navigate, NavLink, Outlet, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { Link, Navigate, NavLink, Outlet, Route, Routes, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import axios from "axios";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -2379,20 +2379,23 @@ function PurchasesPage({ user, view }: {
   view: "approvals" | "notifications" | "manual-order" | "orders";
 }) {
   const query = useQueryClient();
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const draftParam = Number(searchParams.get("draft"));
+  const manualDraftId = view === "manual-order" && Number.isSafeInteger(draftParam) && draftParam > 0
+    ? draftParam : null;
   const isAdmin = user.roles.includes("admin");
   const isCashier = user.roles.includes("cashier");
   const canCreateManualOrder = canCreateManualPurchaseOrder(user);
   const canReceive = user.modules?.includes("stock_receiving") === true;
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [requestForm, setRequestForm] = useState({ supplierId: "", notes: "" });
-  const [requestLines, setRequestLines] = useState<PurchaseRequestLineDraft[]>([emptyPurchaseRequestLine()]);
-  const requestFormRef = useRef<HTMLFormElement>(null);
   const [manualOrderForm, setManualOrderForm] = useState({ supplierId: "", notes: "" });
   const [manualOrderLines, setManualOrderLines] = useState<ManualOrderLineDraft[]>([
     emptyManualOrderLine(), emptyManualOrderLine(),
   ]);
   const manualOrderTableRef = useRef<HTMLDivElement>(null);
+  const loadedManualDraftId = useRef<number | null>(null);
   const [focusManualOrderRow, setFocusManualOrderRow] = useState<number | null>(null);
   const [selectedRequestId, setSelectedRequestId] = useState<number | null>(null);
   const [editingRequestId, setEditingRequestId] = useState<number | null>(null);
@@ -2405,6 +2408,7 @@ function PurchasesPage({ user, view }: {
   const [receiptKey, setReceiptKey] = useState("");
   const [receiveQuantities, setReceiveQuantities] = useState<Record<number, string>>({});
   const [receiveBatch, setReceiveBatch] = useState({ batchCode: "", expiryDate: "" });
+  const requestDetailId = manualDraftId ?? selectedRequestId;
 
   const catalogue = useQuery({
     queryKey: ["purchase-request-catalogue"],
@@ -2428,9 +2432,9 @@ function PurchasesPage({ user, view }: {
     queryFn: async () => (await api.get<{ orders: PurchaseOrderSummary[] }>("/purchase-orders")).data.orders,
   });
   const requestDetail = useQuery({
-    queryKey: ["purchase-request", selectedRequestId],
-    enabled: selectedRequestId !== null,
-    queryFn: async () => (await api.get<PurchaseRequestDetail>(`/purchase-requests/${selectedRequestId}`)).data,
+    queryKey: ["purchase-request", requestDetailId],
+    enabled: requestDetailId !== null,
+    queryFn: async () => (await api.get<PurchaseRequestDetail>(`/purchase-requests/${requestDetailId}`)).data,
   });
   const orderDetail = useQuery({
     queryKey: ["purchase-order-detail", selectedOrderId],
@@ -2456,25 +2460,6 @@ function PurchasesPage({ user, view }: {
     void query.invalidateQueries({ queryKey: ["dashboard"] });
     void query.invalidateQueries({ queryKey: ["reports"] });
   };
-  const createRequest = useMutation({
-    mutationFn: (status: "draft" | "pending_approval") => api.post("/purchase-requests", {
-      supplierId: Number(requestForm.supplierId),
-      notes: requestForm.notes,
-      status,
-      items: requestLines.map((item) => ({
-        productId: Number(item.productId), quantity: item.quantity, unitCost: item.unitCost,
-        discountAmount: item.discountAmount,
-      })),
-    }),
-    onSuccess: (response, status) => {
-      setError("");
-      setNotice(`${(response.data as { requestNumber: string }).requestNumber} ${status === "draft" ? "saved as a draft." : "submitted for approval."}`);
-      setRequestForm({ supplierId: "", notes: "" });
-      setRequestLines([emptyPurchaseRequestLine()]);
-      refreshRequests();
-    },
-    onError: (reason) => setError(getErrorMessage(reason)),
-  });
   const updateRequest = useMutation({
     mutationFn: () => api.put(`/purchase-requests/${editingRequestId}`, {
       supplierId: editRequestForm.supplierId ? Number(editRequestForm.supplierId) : null,
@@ -2518,20 +2503,50 @@ function PurchasesPage({ user, view }: {
     onSuccess: () => void query.invalidateQueries({ queryKey: ["purchase-request-notifications"] }),
     onError: (reason) => setError(getErrorMessage(reason)),
   });
-  const createManualOrder = useMutation({
-    mutationFn: () => api.post("/purchase-orders/manual-drafts", {
-      supplierId: manualOrderForm.supplierId ? Number(manualOrderForm.supplierId) : null,
-      notes: manualOrderForm.notes,
-      items: manualOrderLines.filter((item) => item.productId).map((item) => ({
+  const saveManualOrder = useMutation({
+    mutationFn: async (status: "draft" | "pending_approval") => {
+      const items = manualOrderLines.filter((item) => item.productId).map((item) => ({
         productId: Number(item.productId), quantity: item.quantity, unitCost: item.unitCost,
-      })),
-    }),
-    onSuccess: (response) => {
+      }));
+      const payload = {
+        supplierId: manualOrderForm.supplierId ? Number(manualOrderForm.supplierId) : null,
+        notes: manualOrderForm.notes,
+        items,
+      };
+      if (manualDraftId !== null) {
+        const updated = await api.put(`/purchase-requests/${manualDraftId}`, {
+          ...payload,
+          items: items.map((item) => ({ ...item, discountAmount: "0.00" })),
+        });
+        if (status === "pending_approval") {
+          const submitted = await api.post(`/purchase-requests/${manualDraftId}/submit`);
+          return {
+            data: {
+              ...updated.data, ...submitted.data, id: manualDraftId,
+              orderNumber: submitted.data.orderNumber ?? updated.data.requestNumber,
+            },
+          };
+        }
+        return { data: { ...updated.data, id: manualDraftId, orderNumber: updated.data.requestNumber } };
+      }
+      return api.post("/purchase-orders/manual-drafts", { ...payload, status });
+    },
+    onSuccess: (response, status) => {
       setError("");
-      setNotice(`${response.data.orderNumber} submitted for administrator approval.`);
-      setManualOrderForm({ supplierId: "", notes: "" });
-      setManualOrderLines([emptyManualOrderLine(), emptyManualOrderLine()]);
-      setFocusManualOrderRow(null);
+      const orderNumber = response.data.orderNumber ?? response.data.requestNumber;
+      if (status === "draft") {
+        const savedId = Number(response.data.id);
+        loadedManualDraftId.current = savedId;
+        setSearchParams({ draft: String(savedId) }, { replace: true });
+        setNotice(`${orderNumber} saved as a draft.`);
+      } else {
+        loadedManualDraftId.current = null;
+        setSearchParams({}, { replace: true });
+        setNotice(`${orderNumber} submitted for administrator approval.`);
+        setManualOrderForm({ supplierId: "", notes: "" });
+        setManualOrderLines([emptyManualOrderLine(), emptyManualOrderLine()]);
+        setFocusManualOrderRow(null);
+      }
       refreshRequests();
     },
     onError: (reason) => setError(getErrorMessage(reason)),
@@ -2565,6 +2580,36 @@ function PurchasesPage({ user, view }: {
     }
   }, [orderDetail.data, selectedOrderId]);
   useEffect(() => {
+    if (view !== "manual-order") return;
+    if (manualDraftId === null) {
+      if (loadedManualDraftId.current !== null) {
+        loadedManualDraftId.current = null;
+        setManualOrderForm({ supplierId: "", notes: "" });
+        setManualOrderLines([emptyManualOrderLine(), emptyManualOrderLine()]);
+      }
+      return;
+    }
+    const detail = requestDetail.data;
+    if (!detail || loadedManualDraftId.current === manualDraftId) return;
+    if (detail.request.requestType !== "manual_order" || detail.request.status !== "draft"
+      || (!isAdmin && detail.request.requestedBy !== user.id)) {
+      setError("That manual order draft is unavailable or has already been submitted.");
+      setSearchParams({}, { replace: true });
+      return;
+    }
+    setManualOrderForm({
+      supplierId: detail.request.supplierId === null ? "" : String(detail.request.supplierId),
+      notes: detail.request.notes ?? "",
+    });
+    setManualOrderLines(detail.items.map((item) => ({
+      productId: item.productId === null ? "" : String(item.productId),
+      productSearch: item.productId === null ? "" : `${item.name} · ${item.sku}`,
+      quantity: item.quantity,
+      unitCost: item.unitCost,
+    })));
+    loadedManualDraftId.current = manualDraftId;
+  }, [view, manualDraftId, requestDetail.data, isAdmin, user.id, setSearchParams]);
+  useEffect(() => {
     if (focusManualOrderRow === null) return;
     manualOrderTableRef.current
       ?.querySelector<HTMLInputElement>(`[data-row="${focusManualOrderRow}"][data-col="product"]`)
@@ -2580,28 +2625,6 @@ function PurchasesPage({ user, view }: {
       productId: item.productId === null ? "" : String(item.productId),
       quantity: item.quantity, unitCost: item.unitCost, discountAmount: item.discountAmount,
     })));
-  };
-  const validateRequestForm = () => {
-    if (!requestForm.supplierId || !requestLines.length || requestLines.some((line) => !line.productId)) {
-      setError("Select a supplier and at least one product.");
-      return false;
-    }
-    const distinct = new Set(requestLines.map((line) => line.productId));
-    if (distinct.size !== requestLines.length) {
-      setError("A product may only appear once in a purchase request.");
-      return false;
-    }
-    if (requestLines.some((line) => {
-      const quantity = Number(line.quantity);
-      const cost = Number(line.unitCost);
-      const discount = Number(line.discountAmount);
-      return !Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(cost) || cost < 0
-        || !Number.isFinite(discount) || discount < 0 || discount > quantity * cost;
-    })) {
-      setError("Enter valid quantities and prices. Each discount must not exceed its line subtotal.");
-      return false;
-    }
-    return true;
   };
   const updateManualOrderLine = (index: number, changes: Partial<ManualOrderLineDraft>) => {
     setManualOrderLines((current) => current.map((line, currentIndex) =>
@@ -2631,6 +2654,8 @@ function PurchasesPage({ user, view }: {
   const clearManualOrder = () => {
     setManualOrderForm({ supplierId: "", notes: "" });
     setManualOrderLines([emptyManualOrderLine(), emptyManualOrderLine()]);
+    loadedManualDraftId.current = null;
+    setSearchParams({}, { replace: true });
     setFocusManualOrderRow(0);
     setError("");
     setNotice("");
@@ -2706,16 +2731,19 @@ function PurchasesPage({ user, view }: {
       items,
     });
   };
-  const requestRows = requestList.data ?? [];
+  const requestRows = (requestList.data ?? []).filter((request) =>
+    !isAdmin || request.requestType !== "manual_order" || request.status !== "draft");
   const openNotifications = (notifications.data ?? []).filter((item) => !item.readAt);
   const catalogueSuppliers = catalogue.data?.suppliers ?? [];
   const catalogueProducts = catalogue.data?.products ?? [];
   const selectedRequest = requestDetail.data;
   const selectedOrder = orderDetail.data;
   const selectedRequestSummary = requestRows.find((request) => request.id === selectedRequestId);
-  const canEditRequest = (request: PurchaseRequestSummary) => isAdmin
-    ? ["draft", "pending_approval", "approved", "ordered", "partially_received"].includes(request.status)
-    : isCashier && request.status === "draft";
+  const canEditRequest = (request: PurchaseRequestSummary) => request.requestType === "manual_order" && request.status === "draft"
+    ? request.requestedBy === user.id && user.roles.some((role) => ["admin", "cashier", "manager", "procurement_officer"].includes(role))
+    : isAdmin
+      ? ["draft", "pending_approval", "approved", "ordered", "partially_received"].includes(request.status)
+      : isCashier && request.status === "draft";
   const pageTitle = {
     approvals: "Purchase Approvals",
     notifications: "Notifications",
@@ -2727,40 +2755,18 @@ function PurchasesPage({ user, view }: {
     <PageHeader eyebrow="PURCHASING" title={pageTitle} detail="Manage purchase requests, order approvals, supplier orders, and stock receiving." />
     {notice && <div role="status" className="success-banner">{notice}</div>}
     {error && <ErrorBanner message={error} onRetry={() => setError("")} />}
-    {(catalogue.isError || requestList.isError || orders.isError || notifications.isError) && <ErrorBanner
-      message={getErrorMessage(catalogue.error ?? requestList.error ?? orders.error ?? notifications.error)}
-      onRetry={() => { void catalogue.refetch(); void requestList.refetch(); void orders.refetch(); void notifications.refetch(); }} />}
-
-    {view === "approvals" && isCashier && <section className="panel operation-form-panel">
-      <div className="panel-heading"><div><div className="eyebrow">NEW REQUEST</div><h2>Request stock</h2></div><span className="pending-pill">Requires administrator approval</span></div>
-      <form ref={requestFormRef} className="operation-form" onSubmit={(event) => {
-        event.preventDefault();
-        if (!validateRequestForm()) return;
-        setError("");
-        createRequest.mutate("pending_approval");
-      }}>
-        <label>Supplier<select required value={requestForm.supplierId} onChange={(event) => setRequestForm({ ...requestForm, supplierId: event.target.value })}>
-          <option value="">Select supplier</option>{catalogueSuppliers.map((supplier) => <option key={supplier.id} value={supplier.id}>{supplier.name}</option>)}
-        </select></label>
-        <label>Additional notes or reason<textarea rows={2} maxLength={1000} value={requestForm.notes}
-          onChange={(event) => setRequestForm({ ...requestForm, notes: event.target.value })} placeholder="Why is this stock needed?" /></label>
-        <PurchaseRequestLineEditor items={requestLines} products={catalogueProducts} onChange={setRequestLines} />
-        <div className="row-actions">
-          <button className="button button-light" type="button" disabled={createRequest.isPending}
-            onClick={() => {
-              if (!requestFormRef.current?.reportValidity() || !validateRequestForm()) return;
-              setError("");
-              createRequest.mutate("draft");
-            }}>{createRequest.isPending ? "Saving…" : "Save draft"}</button>
-          <button className="button button-dark" disabled={createRequest.isPending}>{createRequest.isPending ? "Submitting…" : "Submit for approval"}</button>
-        </div>
-      </form>
-    </section>}
+    {(catalogue.isError || requestList.isError || orders.isError || notifications.isError
+      || (manualDraftId !== null && requestDetail.isError)) && <ErrorBanner
+      message={getErrorMessage(catalogue.error ?? requestList.error ?? orders.error ?? notifications.error ?? requestDetail.error)}
+      onRetry={() => {
+        void catalogue.refetch(); void requestList.refetch(); void orders.refetch(); void notifications.refetch();
+        if (manualDraftId !== null) void requestDetail.refetch();
+      }} />}
 
     {view === "approvals" && <>
     <section className="panel operation-table-panel">
       <div className="panel-heading"><div><div className="eyebrow">{isAdmin ? "ADMINISTRATOR QUEUE" : "CASHIER DASHBOARD"}</div>
-        <h2>{isAdmin ? "Purchase Approvals" : "My Purchase Requests"}</h2></div><span className="count-badge">{requestRows.length}</span></div>
+        <h2>{isAdmin ? "Purchase Approvals" : "My Purchase Orders"}</h2></div><span className="count-badge">{requestRows.length}</span></div>
       {requestList.isPending ? <LoadingRows /> : requestRows.length ? <div className="product-table-wrap"><table className="product-table">
         <thead><tr>{isAdmin && <th>SUBMITTED BY</th>}<th>REQUEST / ORDER</th><th>SUPPLIER</th><th>PRODUCTS</th><th>QUANTITY</th><th>SUBTOTAL</th><th>DISCOUNT</th><th>TAX</th><th>TOTAL</th><th>SUBMITTED</th><th>STATUS</th><th>ACTION</th></tr></thead>
         <tbody>{requestRows.map((request) => <tr key={request.id}>
@@ -2774,6 +2780,10 @@ function PurchasesPage({ user, view }: {
           <td className="row-actions">
             <button className="small-action" type="button" onClick={() => { setSelectedRequestId(request.id); setEditingRequestId(null); }}>View</button>
             {canEditRequest(request) && <button className="small-action" type="button" onClick={async () => {
+              if (request.requestType === "manual_order" && request.status === "draft") {
+                navigate(`/purchases/manual-order?draft=${request.id}`);
+                return;
+              }
               try {
                 const detail = (await api.get<PurchaseRequestDetail>(`/purchase-requests/${request.id}`)).data;
                 beginRequestEdit(detail);
@@ -2799,7 +2809,7 @@ function PurchasesPage({ user, view }: {
                 onClick={() => cancelRequest.mutate(request.id)}>Cancel</button>}
           </td>
         </tr>)}</tbody>
-      </table></div> : <EmptyState title={isAdmin ? "No purchase requests awaiting review" : "No purchase requests yet"} detail={isAdmin ? "New cashier submissions will appear here." : "Create a request above to ask for stock."} />}
+      </table></div> : <EmptyState title={isAdmin ? "No purchase requests awaiting review" : "No purchase orders yet"} detail={isAdmin ? "New cashier submissions will appear here." : "Create a manual draft order, then submit it for approval."} />}
     </section>
 
     {selectedRequestId !== null && <section className="panel operation-table-panel">
@@ -2881,12 +2891,17 @@ function PurchasesPage({ user, view }: {
 
     {view === "manual-order" && canCreateManualOrder && <section className="panel operation-form-panel">
       <div className="panel-heading">
-        <div><div className="eyebrow">NEW ORDER</div><h2>Create a manual draft order</h2></div>
-        <span className="pending-pill">Requires administrator approval</span>
+        <div><div className="eyebrow">{manualDraftId === null ? "NEW ORDER" : "EDIT DRAFT"}</div><h2>Create a manual draft order</h2></div>
+        <span className="pending-pill">{manualDraftId === null ? "Save as draft or submit for approval" : "Changes are saved to this draft"}</span>
       </div>
-      <form className="operation-form" onSubmit={(event) => {
+      {manualDraftId !== null && requestDetail.isPending ? <LoadingRows />
+        : manualDraftId !== null && requestDetail.isError ? <div className="empty-state">
+          <strong>Saved draft unavailable</strong><span>Retry loading it or start a new order.</span>
+          <button className="button button-light" type="button" onClick={clearManualOrder}>Start new order</button>
+        </div>
+        : <form className="operation-form" onSubmit={(event) => {
         event.preventDefault();
-        if (validateManualOrder()) createManualOrder.mutate();
+        if (validateManualOrder()) saveManualOrder.mutate("pending_approval");
       }}>
         <label>Supplier (optional)<select value={manualOrderForm.supplierId}
           onChange={(event) => setManualOrderForm({ ...manualOrderForm, supplierId: event.target.value })}>
@@ -2942,13 +2957,17 @@ function PurchasesPage({ user, view }: {
           <div><span>Grand Total (KES)</span><strong>{money(manualOrderTotal)}</strong></div>
         </div>
         <div className="manual-order-actions">
-          <button className="button button-light" type="button" onClick={addManualOrderRow}>Add Item</button>
-          <button className="button button-light" type="button" onClick={clearManualOrder}>Clear Order</button>
-          <button className="button button-dark" type="submit" disabled={createManualOrder.isPending || catalogue.isPending}>
-            {createManualOrder.isPending ? "Submitting…" : "Create Draft Order"}
+          <button className="button button-light" type="button" onClick={addManualOrderRow} disabled={saveManualOrder.isPending}>Add Item</button>
+          <button className="button button-light" type="button" onClick={clearManualOrder} disabled={saveManualOrder.isPending}>Clear Order</button>
+          <button className="button button-light" type="button" disabled={saveManualOrder.isPending || catalogue.isPending}
+            onClick={() => { if (validateManualOrder()) saveManualOrder.mutate("draft"); }}>
+            {saveManualOrder.isPending ? "Saving…" : manualDraftId === null ? "Save Draft" : "Update Draft"}
+          </button>
+          <button className="button button-dark" type="submit" disabled={saveManualOrder.isPending || catalogue.isPending}>
+            {saveManualOrder.isPending ? "Submitting…" : "Submit for Approval"}
           </button>
         </div>
-      </form>
+      </form>}
     </section>}
 
     {view === "orders" && <>

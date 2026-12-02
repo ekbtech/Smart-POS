@@ -209,25 +209,26 @@ Notifications, User Management, Price History, Backups, and Offline Sync are gro
 - `POST /suppliers` — admin, manager, or procurement officer.
 - `GET /purchase-orders`
 - `POST /purchase-orders` — create a draft; admin, manager, or procurement officer.
-- `POST /purchase-orders/manual-drafts` — create a multi-product manual order in `pending_approval`; supplier is optional. Cashier, administrator, manager, or procurement officer. The server generates one PO number, persists the order in the approval queue, and does not change stock.
+- `POST /purchase-orders/manual-drafts` — create a multi-product manual order with optional `status` (`draft` or `pending_approval`); supplier is optional. Cashier, administrator, manager, or procurement officer. Drafts are saved as `manual_order` purchase requests only; a purchase order is created when submitted. Submitted orders enter the approval queue. Neither action changes stock.
 - `GET /purchase-orders/:id`
 - `POST /purchase-orders/:id/approve` — admin or manager.
 - `POST /purchase-orders/:id/receive` — requires both `purchases` and configurable `stock_receiving` permission. Manual orders become receivable after administrator approval; cashiers can receive only when granted that permission.
 - `GET /purchase-requests/catalogue` — supplier and active-product choices, including purchase prices and product tax rates.
-- `GET /purchase-requests` — administrators see all requests; other authorized users see their own.
-- `GET /purchase-requests/:id` — full request, line, decision, and total details; administrators or the submitting cashier.
-- `POST /purchase-requests` — cashier creates a draft or submits a request with multiple product lines. The server generates the request number and calculates subtotal, line discounts, product-rate tax, and total.
-- `POST /purchase-requests/:id/submit` — submit an owned draft for administrator approval.
-- `PUT /purchase-requests/:id` — cashier edits an owned draft; an administrator can edit pending requests and approved orders. Editing an approved request updates its linked order, records a before/after audit snapshot, and notifies the requester.
+- `GET /purchase-requests` — administrators see submitted requests; other authorized users see their own, including saved manual drafts.
+- `GET /purchase-requests/:id` — full request, line, decision, and total details; administrators or the authorized submitting user.
+- `POST /purchase-requests` — legacy request-entry endpoint retained for API compatibility and historical purchasing records. New manual orders should use `POST /purchase-orders/manual-drafts`.
+- `POST /purchase-requests/:id/submit` — submit an owned manual-order draft or legacy request for administrator approval.
+- `PUT /purchase-requests/:id` — authorized submitters can edit their own drafts; an administrator can edit pending requests and approved orders. Editing an approved request updates its linked order, records a before/after audit snapshot, and notifies the requester.
 - `POST /purchase-requests/:id/approve` and `POST /purchase-requests/:id/reject` — administrator-only decisions. Rejection requires a reason. Approval creates an official order for purchase requests or changes a submitted manual order to `approved`; neither action changes inventory. A user cannot approve their own submission.
 - `POST /purchase-requests/:id/cancel` — cancel an eligible owned draft/pending request, or an unreceived order as an administrator.
 - `GET /purchase-requests/notifications` and `PATCH /purchase-requests/notifications/:id/read` — read and acknowledge in-app purchase updates for the signed-in user.
 
-Create a manual order without requiring a supplier:
+Create and save a manual order draft without requiring a supplier (omit `status` to submit immediately):
 
 ```json
 {
   "supplierId": null,
+  "status": "draft",
   "notes": "Deliver to the main store",
   "items": [
     { "productId": 3, "quantity": "1", "unitCost": "10.00" },
@@ -236,7 +237,7 @@ Create a manual order without requiring a supplier:
 }
 ```
 
-Manual orders are shown in Purchase Approvals and Purchase Orders with the same generated PO number. Administrators can edit or reject them; approval makes them available to authorized receiving users. The Notifications page records submission, edit, decision, receipt, and completion events. Purchase Orders shows receipt history, dates, receiving users, and quantities.
+The Create Manual Draft Order page is the single cashier entry point for new purchasing orders. Cashiers and other authorized submitters can save a draft and later edit or submit it; drafts are private to the submitter until submitted. Manual orders are shown in Purchase Approvals and Purchase Orders with the same generated PO number after submission. Administrators can edit or reject them; approval makes them available to authorized receiving users. The Notifications page records submission, edit, decision, receipt, and completion events. Purchase Orders shows receipt history, dates, receiving users, and quantities. The legacy request-entry API and existing request records remain available for compatibility; no historical rows are deleted.
 
 An approved order can be received in partial deliveries:
 

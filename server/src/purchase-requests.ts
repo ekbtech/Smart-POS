@@ -55,6 +55,7 @@ export const updatePurchaseRequestSchema = z.object({
 export const createManualDraftOrderSchema = z.object({
   supplierId: z.number().int().positive().nullable().optional(),
   notes: z.string().trim().max(1000).optional(),
+  status: z.enum(["draft", "pending_approval"]).optional(),
   items: manualOrderItemsSchema,
 }).strict();
 
@@ -319,6 +320,35 @@ function createManualOrderNumber() {
   return `PO-${date}-${randomUUID().slice(0, 8).toUpperCase()}`;
 }
 
+async function createPendingManualPurchaseOrder(
+  connection: PoolConnection,
+  input: {
+    branchId: number;
+    supplierId: number | null;
+    orderNumber: string;
+    notes: string | null;
+    createdBy: number;
+    requestId: number;
+    items: Array<{ productId: number; quantity: string; unitCost: string }>;
+  },
+) {
+  const [orderResult] = await connection.execute(
+    `INSERT INTO purchase_orders
+       (branch_id, supplier_id, order_number, status, notes, created_by, purchase_request_id)
+     VALUES (?, ?, ?, 'pending_approval', ?, ?, ?)`,
+    [input.branchId, input.supplierId, input.orderNumber, input.notes, input.createdBy, input.requestId],
+  );
+  const orderId = (orderResult as ResultSetHeader).insertId;
+  for (const item of input.items) {
+    await connection.execute(
+      `INSERT INTO purchase_order_items (purchase_order_id, product_id, quantity_ordered, unit_cost)
+       VALUES (?, ?, ?, ?)`,
+      [orderId, item.productId, item.quantity, item.unitCost],
+    );
+  }
+  return orderId;
+}
+
 export async function createManualDraftOrder(
   input: z.infer<typeof createManualDraftOrderSchema>,
   user: AuthUser,
@@ -332,40 +362,45 @@ export async function createManualDraftOrder(
     const requestItems: RequestItemInput[] = input.items.map((item) => ({ ...item, discountAmount: "0.00" }));
     const lines = await loadProductSnapshots(connection, requestItems, new Set(), false);
     const totals = totalsFromLines(lines);
+    const status = input.status ?? "pending_approval";
     const orderNumber = createManualOrderNumber();
     const [requestResult] = await connection.execute(
       `INSERT INTO purchase_requests
          (request_number, request_type, branch_id, supplier_id, requested_by, status, notes,
           subtotal, discount, tax, total, submitted_at)
-       VALUES (?, 'manual_order', ?, ?, ?, 'pending_approval', ?, ?, ?, ?, ?, UTC_TIMESTAMP(3))`,
-      [orderNumber, user.branchId, supplierId, user.id, input.notes || null,
-        totals.subtotal, totals.discount, totals.tax, totals.total],
+       VALUES (?, 'manual_order', ?, ?, ?, ?, ?, ?, ?, ?, ?, IF(? = 'pending_approval', UTC_TIMESTAMP(3), NULL))`,
+      [orderNumber, user.branchId, supplierId, user.id, status, input.notes || null,
+        totals.subtotal, totals.discount, totals.tax, totals.total, status],
     );
     const requestId = (requestResult as ResultSetHeader).insertId;
     await replaceRequestItems(connection, requestId, lines);
-    const [orderResult] = await connection.execute(
-      `INSERT INTO purchase_orders
-         (branch_id, supplier_id, order_number, status, notes, created_by, purchase_request_id)
-       VALUES (?, ?, ?, 'pending_approval', ?, ?, ?)`,
-      [user.branchId, supplierId, orderNumber, input.notes || null, user.id, requestId],
-    );
-    const orderId = (orderResult as ResultSetHeader).insertId;
-    for (const line of lines) {
-      await connection.execute(
-        `INSERT INTO purchase_order_items (purchase_order_id, product_id, quantity_ordered, unit_cost)
-         VALUES (?, ?, ?, ?)`,
-        [orderId, line.productId, line.quantity, line.unitCost],
-      );
+    let orderId: number | null = null;
+    if (status === "pending_approval") {
+      orderId = await createPendingManualPurchaseOrder(connection, {
+        branchId: user.branchId,
+        supplierId,
+        orderNumber,
+        notes: input.notes || null,
+        createdBy: user.id,
+        requestId,
+        items: lines.map((line) => ({
+          productId: line.productId, quantity: line.quantity, unitCost: line.unitCost,
+        })),
+      });
+      await notifyAdministrators(connection, requestId, `${orderNumber} is waiting for administrator approval.`);
     }
-    await notifyAdministrators(connection, requestId, `${orderNumber} is waiting for administrator approval.`);
-    await writePurchaseAudit(connection, user.id, "manual_order.submitted", requestId, orderId, {
-      orderNumber, supplierId, notes: input.notes || null, totals,
-      items: lines.map((line) => ({
-        productId: line.productId, sku: line.sku, name: line.name,
-        quantity: line.quantity, unitCost: line.unitCost, total: line.total,
-      })),
-    });
-    return { id: requestId, purchaseOrderId: orderId, orderNumber, status: "pending_approval", ...totals };
+    await writePurchaseAudit(connection, user.id,
+      status === "draft" ? "manual_order.draft_saved" : "manual_order.submitted",
+      requestId, orderId, {
+        orderNumber, status, supplierId, notes: input.notes || null, totals,
+        items: lines.map((line) => ({
+          productId: line.productId, sku: line.sku, name: line.name,
+          quantity: line.quantity, unitCost: line.unitCost, total: line.total,
+        })),
+      });
+    return {
+      id: requestId, purchaseOrderId: orderId, requestNumber: orderNumber, orderNumber, status, ...totals,
+    };
   });
 }
 
@@ -429,12 +464,13 @@ export async function createPurchaseRequest(
 }
 
 export async function submitPurchaseRequest(id: number, user: AuthUser) {
-  requireCashier(user);
   return withTransaction(async (connection) => {
     const [requests] = await connection.execute<Array<RowDataPacket & {
-      id: number; request_number: string; branch_id: number; requested_by: number; status: string; supplier_id: number;
+      id: number; request_number: string; request_type: "purchase_request" | "manual_order"; branch_id: number;
+      requested_by: number; status: string; supplier_id: number | null; notes: string | null;
     }>>(
-      "SELECT id, request_number, branch_id, requested_by, status, supplier_id FROM purchase_requests WHERE id = ? FOR UPDATE",
+      `SELECT id, request_number, request_type, branch_id, requested_by, status, supplier_id, notes
+       FROM purchase_requests WHERE id = ? FOR UPDATE`,
       [id],
     );
     const request = requests[0];
@@ -442,20 +478,56 @@ export async function submitPurchaseRequest(id: number, user: AuthUser) {
       throw new HttpError(404, "Purchase request not found.");
     }
     if (request.status !== "draft") throw new HttpError(409, "Only draft purchase requests can be submitted.");
-    await ensureActiveSupplier(connection, request.supplier_id);
-    const [items] = await connection.execute<Array<RowDataPacket & { count: number }>>(
-      "SELECT COUNT(*) AS count FROM purchase_request_items WHERE request_id = ?",
+    if (request.request_type === "manual_order") {
+      if (!user.roles.some((role) => ["admin", "cashier", "manager", "procurement_officer"].includes(role))) {
+        throw new HttpError(403, "Manual purchase-order permission required.");
+      }
+    } else {
+      requireCashier(user);
+    }
+    if (request.supplier_id !== null) await ensureActiveSupplier(connection, request.supplier_id);
+    const [items] = await connection.execute<Array<RowDataPacket & {
+      product_id: number | null; requested_quantity: string; unit_cost: string;
+    }>>(
+      `SELECT product_id, requested_quantity, unit_cost
+       FROM purchase_request_items WHERE request_id = ? ORDER BY id FOR UPDATE`,
       [id],
     );
-    if (!Number(items[0]?.count)) throw new HttpError(409, "Add at least one product before submitting the request.");
+    if (!items.length) throw new HttpError(409, "Add at least one product before submitting the request.");
+    let orderId: number | null = null;
+    if (request.request_type === "manual_order") {
+      const manualOrderItems: Array<{ productId: number; quantity: string; unitCost: string }> = [];
+      for (const item of items) {
+        if (item.product_id === null) {
+          throw new HttpError(409, "The order contains a product that is no longer available.");
+        }
+        manualOrderItems.push({
+          productId: item.product_id, quantity: item.requested_quantity, unitCost: item.unit_cost,
+        });
+      }
+      orderId = await createPendingManualPurchaseOrder(connection, {
+        branchId: request.branch_id,
+        supplierId: request.supplier_id,
+        orderNumber: request.request_number,
+        notes: request.notes,
+        createdBy: user.id,
+        requestId: request.id,
+        items: manualOrderItems,
+      });
+    }
     await connection.execute(
       "UPDATE purchase_requests SET status = 'pending_approval', submitted_at = UTC_TIMESTAMP(3) WHERE id = ?",
       [id],
     );
     const message = `${request.request_number} is waiting for administrator approval.`;
     await notifyAdministrators(connection, id, message);
-    await writePurchaseAudit(connection, user.id, "request.submitted", id, null, { requestNumber: request.request_number });
-    return { id, status: "pending_approval" };
+    await writePurchaseAudit(connection, user.id, "request.submitted", id, orderId, {
+      requestNumber: request.request_number, orderNumber: request.request_type === "manual_order" ? request.request_number : null,
+    });
+    return {
+      id, status: "pending_approval", purchaseOrderId: orderId,
+      orderNumber: request.request_type === "manual_order" ? request.request_number : null,
+    };
   });
 }
 
@@ -807,7 +879,12 @@ export async function cancelPurchaseRequest(id: number, user: AuthUser) {
 }
 
 function requestConditions(user: AuthUser) {
-  if (user.roles.includes("admin")) return { sql: "1 = 1", params: [] as number[] };
+  if (user.roles.includes("admin")) {
+    return {
+      sql: "NOT (pr.request_type = 'manual_order' AND pr.status = 'draft')",
+      params: [] as number[],
+    };
+  }
   return { sql: "pr.requested_by = ? AND pr.branch_id = ?", params: [user.id, user.branchId] };
 }
 
@@ -861,9 +938,9 @@ export async function listPurchaseRequests(user: AuthUser) {
 
 export async function getPurchaseRequest(id: number, user: AuthUser) {
   const conditions = user.roles.includes("admin")
-    ? "pr.id = ?"
+    ? "pr.id = ? AND (pr.request_type <> 'manual_order' OR pr.status <> 'draft' OR pr.requested_by = ?)"
     : "pr.id = ? AND pr.requested_by = ? AND pr.branch_id = ?";
-  const values = user.roles.includes("admin") ? [id] : [id, user.id, user.branchId];
+  const values = user.roles.includes("admin") ? [id, user.id] : [id, user.id, user.branchId];
   const [requests] = await pool.execute<Array<RequestRecord>>(
     `SELECT pr.id, pr.request_number, pr.branch_id, pr.supplier_id, s.name AS supplier_name,
             pr.requested_by, u.name AS requester_name, pr.request_type, pr.status, pr.notes,
