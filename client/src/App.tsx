@@ -2278,7 +2278,7 @@ type PurchaseRequestProduct = {
   id: number; sku: string; name: string; unit: string; purchasePrice: string | null; taxRate: string;
 };
 type PurchaseRequestLineDraft = { productId: string; quantity: string; unitCost: string; discountAmount: string };
-type ManualOrderLineDraft = { productId: string; quantity: string; unitCost: string };
+type ManualOrderLineDraft = { productId: string; productSearch: string; quantity: string; unitCost: string };
 type PurchaseRequestSummary = {
   id: number; requestNumber: string; requestType: "purchase_request" | "manual_order";
   supplierId: number | null; requestedBy: number; supplier: string | null; requester: string; status: string;
@@ -2319,7 +2319,10 @@ type PurchaseRequestNotification = {
 const emptyPurchaseRequestLine = (): PurchaseRequestLineDraft => ({
   productId: "", quantity: "1", unitCost: "0.00", discountAmount: "0.00",
 });
-const emptyManualOrderLine = (): ManualOrderLineDraft => ({ productId: "", quantity: "1", unitCost: "" });
+const emptyManualOrderLine = (): ManualOrderLineDraft => ({
+  productId: "", productSearch: "", quantity: "1", unitCost: "0.00",
+});
+const manualOrderProductLabel = (product: PurchaseRequestProduct) => `${product.name} · ${product.sku}`;
 const roundPurchaseMoney = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100;
 
 function PurchaseRequestLineEditor({
@@ -2406,8 +2409,11 @@ function PurchasesPage({ user, view }: {
   const [requestLines, setRequestLines] = useState<PurchaseRequestLineDraft[]>([emptyPurchaseRequestLine()]);
   const requestFormRef = useRef<HTMLFormElement>(null);
   const [manualOrderForm, setManualOrderForm] = useState({ supplierId: "", notes: "" });
-  const [manualOrderLines, setManualOrderLines] = useState<ManualOrderLineDraft[]>([]);
-  const [manualEntry, setManualEntry] = useState(emptyManualOrderLine);
+  const [manualOrderLines, setManualOrderLines] = useState<ManualOrderLineDraft[]>([
+    emptyManualOrderLine(), emptyManualOrderLine(),
+  ]);
+  const manualOrderTableRef = useRef<HTMLDivElement>(null);
+  const [focusManualOrderRow, setFocusManualOrderRow] = useState<number | null>(null);
   const [selectedRequestId, setSelectedRequestId] = useState<number | null>(null);
   const [editingRequestId, setEditingRequestId] = useState<number | null>(null);
   const [editRequestForm, setEditRequestForm] = useState({ supplierId: "", notes: "", adminComment: "" });
@@ -2536,7 +2542,7 @@ function PurchasesPage({ user, view }: {
     mutationFn: () => api.post("/purchase-orders/manual-drafts", {
       supplierId: manualOrderForm.supplierId ? Number(manualOrderForm.supplierId) : null,
       notes: manualOrderForm.notes,
-      items: manualOrderLines.map((item) => ({
+      items: manualOrderLines.filter((item) => item.productId).map((item) => ({
         productId: Number(item.productId), quantity: item.quantity, unitCost: item.unitCost,
       })),
     }),
@@ -2544,8 +2550,8 @@ function PurchasesPage({ user, view }: {
       setError("");
       setNotice(`${response.data.orderNumber} submitted for administrator approval.`);
       setManualOrderForm({ supplierId: "", notes: "" });
-      setManualOrderLines([]);
-      setManualEntry(emptyManualOrderLine());
+      setManualOrderLines([emptyManualOrderLine(), emptyManualOrderLine()]);
+      setFocusManualOrderRow(null);
       refreshRequests();
     },
     onError: (reason) => setError(getErrorMessage(reason)),
@@ -2578,6 +2584,13 @@ function PurchasesPage({ user, view }: {
       setReceiveQuantities(Object.fromEntries(orderDetail.data.items.map((item) => [item.id, ""])));
     }
   }, [orderDetail.data, selectedOrderId]);
+  useEffect(() => {
+    if (focusManualOrderRow === null) return;
+    manualOrderTableRef.current
+      ?.querySelector<HTMLInputElement>(`[data-row="${focusManualOrderRow}"][data-col="product"]`)
+      ?.focus();
+    setFocusManualOrderRow(null);
+  }, [focusManualOrderRow, manualOrderLines]);
 
   const beginRequestEdit = (detail: PurchaseRequestDetail) => {
     setSelectedRequestId(detail.request.id);
@@ -2610,35 +2623,79 @@ function PurchasesPage({ user, view }: {
     }
     return true;
   };
-  const addManualOrderItem = () => {
-    const quantity = Number(manualEntry.quantity);
-    const unitCost = Number(manualEntry.unitCost);
-    if (!manualEntry.productId || !Number.isFinite(quantity) || quantity <= 0
-      || !Number.isFinite(unitCost) || unitCost <= 0) {
-      setError("Select a product and enter a quantity and unit cost greater than zero.");
-      return;
-    }
-    if (manualOrderLines.some((item) => item.productId === manualEntry.productId)) {
-      setError("This product is already in the order. Edit its quantity instead of adding a duplicate row.");
-      return;
-    }
-    setManualOrderLines([...manualOrderLines, { ...manualEntry }]);
-    setManualEntry(emptyManualOrderLine());
+  const updateManualOrderLine = (index: number, changes: Partial<ManualOrderLineDraft>) => {
+    setManualOrderLines((current) => current.map((line, currentIndex) =>
+      currentIndex === index ? { ...line, ...changes } : line));
     setError("");
   };
+  const selectManualOrderProduct = (index: number, productSearch: string) => {
+    const product = catalogueProducts.find((item) => manualOrderProductLabel(item) === productSearch);
+    if (product && manualOrderLines.some((line, currentIndex) =>
+      currentIndex !== index && line.productId === String(product.id))) {
+      updateManualOrderLine(index, { productId: "", productSearch, unitCost: "0.00" });
+      setError("This product is already in the order. Edit its existing row instead.");
+      return;
+    }
+    updateManualOrderLine(index, {
+      productId: product ? String(product.id) : "",
+      productSearch,
+      unitCost: product?.purchasePrice && Number(product.purchasePrice) > 0 ? product.purchasePrice : "0.00",
+    });
+  };
+  const addManualOrderRow = () => {
+    const rowIndex = manualOrderLines.length;
+    setManualOrderLines([...manualOrderLines, emptyManualOrderLine()]);
+    setFocusManualOrderRow(rowIndex);
+    setError("");
+  };
+  const clearManualOrder = () => {
+    setManualOrderForm({ supplierId: "", notes: "" });
+    setManualOrderLines([emptyManualOrderLine(), emptyManualOrderLine()]);
+    setFocusManualOrderRow(0);
+    setError("");
+    setNotice("");
+  };
+  const handleManualOrderEnter = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    const inputs = manualOrderTableRef.current?.querySelectorAll<HTMLInputElement>("[data-manual-cell]");
+    if (!inputs) return;
+    const currentIndex = Array.from(inputs).indexOf(event.currentTarget);
+    if (currentIndex >= 0 && currentIndex < inputs.length - 1) {
+      inputs[currentIndex + 1]?.focus();
+    } else {
+      addManualOrderRow();
+    }
+  };
   const validateManualOrder = () => {
-    if (!manualOrderLines.length || manualOrderLines.some((item) => {
-      const quantity = Number(item.quantity);
-      const unitCost = Number(item.unitCost);
-      return !item.productId || !Number.isFinite(quantity) || quantity <= 0
-        || !Number.isFinite(unitCost) || unitCost <= 0;
-    })) {
-      setError("Add at least one product and enter quantities and unit costs greater than zero.");
+    const selectedLines = manualOrderLines.filter((item) => item.productId);
+    if (!selectedLines.length || manualOrderLines.some((item) => item.productSearch && !item.productId)) {
+      setError("Select a product from the list for each started row.");
       return false;
     }
+    if (new Set(selectedLines.map((item) => item.productId)).size !== selectedLines.length) {
+      setError("A product may only appear once in the order.");
+      return false;
+    }
+    if (selectedLines.some((item) => {
+      const quantity = Number(item.quantity);
+      const unitCost = Number(item.unitCost);
+      return !Number.isFinite(quantity) || quantity <= 0
+        || !Number.isFinite(unitCost) || unitCost <= 0;
+    })) {
+      setError("Enter quantities and unit costs greater than zero for each selected product.");
+      return false;
+    }
+    setError("");
     return true;
   };
-  const manualOrderTotal = roundPurchaseMoney(manualOrderLines.reduce(
+  const selectedManualOrderLines = manualOrderLines.filter((item) => item.productId);
+  const manualOrderProductCount = new Set(selectedManualOrderLines.map((item) => item.productId)).size;
+  const manualOrderQuantity = selectedManualOrderLines.reduce((total, item) => {
+    const quantity = Number(item.quantity);
+    return total + (Number.isFinite(quantity) ? quantity : 0);
+  }, 0);
+  const manualOrderTotal = roundPurchaseMoney(selectedManualOrderLines.reduce(
     (total, item) => total + Number(item.quantity) * Number(item.unitCost),
     0,
   ));
@@ -2856,49 +2913,61 @@ function PurchasesPage({ user, view }: {
           <option value="">No supplier</option>
           {catalogueSuppliers.map((supplier) => <option key={supplier.id} value={supplier.id}>{supplier.name}</option>)}
         </select></label>
-        <label>Notes<input maxLength={1000} value={manualOrderForm.notes}
+        <label>Order Notes<textarea maxLength={1000} value={manualOrderForm.notes}
           onChange={(event) => setManualOrderForm({ ...manualOrderForm, notes: event.target.value })} placeholder="Optional order notes" /></label>
-        <div className="manual-order-entry">
-          <label>Product<select value={manualEntry.productId} onChange={(event) => {
-            const product = catalogueProducts.find((item) => String(item.id) === event.target.value);
-            setManualEntry({
-              ...manualEntry, productId: event.target.value,
-              unitCost: product?.purchasePrice && Number(product.purchasePrice) > 0 ? product.purchasePrice : "",
-            });
-          }}>
-            <option value="">Select product</option>
-            {catalogueProducts.map((product) => <option key={product.id} value={product.id}>{product.name} · {product.sku}</option>)}
-          </select></label>
-          <label>Quantity<input type="number" min="0.001" step="0.001" value={manualEntry.quantity}
-            onChange={(event) => setManualEntry({ ...manualEntry, quantity: event.target.value })} /></label>
-          <label>Unit Cost (KES)<input type="number" min="0.01" step="0.01" value={manualEntry.unitCost}
-            onChange={(event) => setManualEntry({ ...manualEntry, unitCost: event.target.value })} /></label>
-          <button className="button button-light" type="button" onClick={addManualOrderItem}>Add Item</button>
+        <div className="product-table-wrap manual-order-table" ref={manualOrderTableRef}>
+          <table className="product-table">
+            <thead><tr><th>No.</th><th>Product</th><th>Quantity</th><th>Unit Cost (KES)</th><th>Supplier</th><th>Total</th><th>Action</th></tr></thead>
+            <tbody>{manualOrderLines.map((item, index) => {
+              const quantity = Number(item.quantity);
+              const unitCost = Number(item.unitCost);
+              const rowTotal = Number.isFinite(quantity) && Number.isFinite(unitCost)
+                ? roundPurchaseMoney(quantity * unitCost) : 0;
+              return <tr key={`manual-order-row-${index}`}>
+                <td>{index + 1}</td>
+                <td><input aria-label={`Product for row ${index + 1}`} type="text" list="manual-order-product-list"
+                  autoComplete="off" placeholder="Select or search product" value={item.productSearch}
+                  data-manual-cell data-row={index} data-col="product" onKeyDown={handleManualOrderEnter}
+                  onChange={(event) => selectManualOrderProduct(index, event.target.value)} />
+                </td>
+                <td><input aria-label={`Quantity for row ${index + 1}`} type="number" min="0.001" step="0.001"
+                  value={item.quantity} data-manual-cell data-row={index} data-col="quantity" onKeyDown={handleManualOrderEnter}
+                  onChange={(event) => updateManualOrderLine(index, { quantity: event.target.value })} /></td>
+                <td><input aria-label={`Unit cost for row ${index + 1}`} type="number" min="0.01" step="0.01"
+                  value={item.unitCost} data-manual-cell data-row={index} data-col="unitCost" onKeyDown={handleManualOrderEnter}
+                  onChange={(event) => updateManualOrderLine(index, { unitCost: event.target.value })} /></td>
+                <td>{catalogueSuppliers.find((supplier) => String(supplier.id) === manualOrderForm.supplierId)?.name ?? "—"}</td>
+                <td>{money(rowTotal)}</td>
+                <td><button className="small-action" type="button" aria-label={`Remove row ${index + 1}`}
+                  onClick={() => {
+                    setManualOrderLines((current) => current.filter((_line, current) => current !== index));
+                    setError("");
+                  }}>Remove</button></td>
+              </tr>;
+            })}</tbody>
+            <tfoot><tr className="manual-order-grand-total">
+              <td /><td /><td /><td />
+              <th>Grand Total</th>
+              <th>{money(manualOrderTotal)}</th>
+              <td />
+            </tr></tfoot>
+          </table>
         </div>
-        <div className="product-table-wrap manual-order-table"><table className="product-table">
-          <thead><tr><th>No.</th><th>Product</th><th>Quantity</th><th>Unit Cost</th><th>Supplier</th><th>Total</th><th>Action</th></tr></thead>
-          <tbody>{manualOrderLines.map((item, index) => {
-            const product = catalogueProducts.find((candidate) => String(candidate.id) === item.productId);
-            return <tr key={item.productId}>
-              <td>{index + 1}</td><td className="stock-cell">{product?.name ?? `Product ${item.productId}`}</td>
-              <td><input aria-label={`Quantity for ${product?.name ?? "product"}`} type="number" min="0.001" step="0.001"
-                value={item.quantity} onChange={(event) => setManualOrderLines(manualOrderLines.map((line, current) =>
-                  current === index ? { ...line, quantity: event.target.value } : line))} /></td>
-              <td><input aria-label={`Unit cost for ${product?.name ?? "product"}`} type="number" min="0.01" step="0.01"
-                value={item.unitCost} onChange={(event) => setManualOrderLines(manualOrderLines.map((line, current) =>
-                  current === index ? { ...line, unitCost: event.target.value } : line))} /></td>
-              <td>{catalogueSuppliers.find((supplier) => String(supplier.id) === manualOrderForm.supplierId)?.name ?? "—"}</td>
-              <td>{money(roundPurchaseMoney(Number(item.quantity) * Number(item.unitCost)))}</td>
-              <td><button className="small-action" type="button" aria-label={`Remove ${product?.name ?? "product"}`}
-                onClick={() => setManualOrderLines(manualOrderLines.filter((_line, current) => current !== index))}>Remove</button></td>
-            </tr>;
-          })}</tbody>
-          <tfoot><tr><th colSpan={5}>Grand Total</th><th>{money(manualOrderTotal)}</th><th /></tr></tfoot>
-        </table></div>
-        {!manualOrderLines.length && <p className="operation-note">Add products to calculate the order total.</p>}
-        <button className="button button-dark" disabled={createManualOrder.isPending || catalogue.isPending}>
-          {createManualOrder.isPending ? "Submitting…" : "Create Draft Order"}
-        </button>
+        <datalist id="manual-order-product-list">
+          {catalogueProducts.map((product) => <option key={product.id} value={manualOrderProductLabel(product)} />)}
+        </datalist>
+        <div className="manual-order-summary">
+          <div><span>Different products</span><strong>{manualOrderProductCount}</strong></div>
+          <div><span>Total quantity</span><strong>{manualOrderQuantity.toLocaleString("en-KE", { maximumFractionDigits: 3 })}</strong></div>
+          <div><span>Grand Total (KES)</span><strong>{money(manualOrderTotal)}</strong></div>
+        </div>
+        <div className="manual-order-actions">
+          <button className="button button-light" type="button" onClick={addManualOrderRow}>Add Item</button>
+          <button className="button button-light" type="button" onClick={clearManualOrder}>Clear Order</button>
+          <button className="button button-dark" type="submit" disabled={createManualOrder.isPending || catalogue.isPending}>
+            {createManualOrder.isPending ? "Submitting…" : "Create Draft Order"}
+          </button>
+        </div>
       </form>
     </section>}
 
