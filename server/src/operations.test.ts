@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { calculateRefundAmount, openShiftSchema, purchaseOrderSchema, receiveSchema } from "./operations.js";
+import {
+  calculateRefundAmount, calculateShiftExpectedCash, cashMovementsBatchSchema,
+  openShiftSchema, purchaseOrderSchema, receiveSchema,
+} from "./operations.js";
 
 describe("purchase and stock workflows", () => {
   it("accepts fractional stock receipts and rejects duplicate products in an order", () => {
@@ -51,6 +54,27 @@ describe("refund arithmetic", () => {
       expect(openShiftSchema.safeParse({ openingCash: "250.00", counterNumber: "Till 2" }).success).toBe(true);
       expect(openShiftSchema.safeParse({ openingCash: "250.00", counterNumber: "x".repeat(41) }).success).toBe(false);
       expect(openShiftSchema.safeParse({ openingCash: "-1" }).success).toBe(false);
+    });
+
+    it("validates shift opening notes and date while calculating cash refunds in expected drawer cash", () => {
+      expect(openShiftSchema.safeParse({
+        openingCash: "250.00", openedAt: "2026-12-03T07:30:00.000Z", openingNotes: "Opening float checked",
+      }).success).toBe(true);
+      expect(openShiftSchema.safeParse({ openingCash: "250.00", openedAt: "not-a-date" }).success).toBe(false);
+      expect(calculateShiftExpectedCash({
+        openingCash: "100.00", cashSales: "75.25", cashIn: "20.00", cashOut: "5.00",
+        cashRefunds: "10.25", cashExpenses: "4.00",
+      })).toBe("176.00");
+    });
+
+    it("accepts a bounded batch of cash-in and cash-out movements with optional references", () => {
+      expect(cashMovementsBatchSchema.safeParse({
+        items: [
+          { type: "deposit", amount: "20.00", description: "Float top-up", reference: "REF-1" },
+          { type: "withdrawal", amount: "5.00", description: "Petty cash" },
+        ],
+      }).success).toBe(true);
+      expect(cashMovementsBatchSchema.safeParse({ items: [] }).success).toBe(false);
     });
   });
 });

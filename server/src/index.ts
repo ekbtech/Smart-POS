@@ -37,9 +37,11 @@ import {
 } from "./cashier-monitoring.js";
 import { getBranchReport, parseReportRange } from "./reports.js";
 import {
-  addCashMovement, adjustmentSchema, approvePurchaseOrder, cashMovementSchema, closeShift, closeShiftSchema,
+  addCashMovement, addCashMovements, adjustmentSchema, approvePurchaseOrder, cashMovementSchema,
+  cashMovementsBatchSchema, closeShift, closeShiftSchema,
   createCustomer, createExpense, createPurchaseOrder, createRefund, createSupplier, customerSchema,
-  decideExpense, expenseDecisionSchema, expenseSchema, getActiveShift, getInventorySummary, getShiftCloseSummary, listCustomers, listExpenses,
+  decideExpense, expenseDecisionSchema, expenseSchema, getActiveShift, getInventorySummary,
+  getShiftCloseSummary, getShiftRecordDetails, listShiftRecords, listCustomers, listExpenses,
   getPurchaseOrder, getStockMovements, listInventory, listPurchaseOrders, listRefunds, listSuppliers, openShift,
   openShiftSchema, purchaseOrderSchema, receivePurchaseOrder, receiveSchema, refundSchema, adjustInventory,
   cancelPendingSale, cancelSaleSchema,
@@ -1398,6 +1400,16 @@ app.get("/api/shifts/active", authenticate, requireModule("shifts"), (req, res, 
   handleOperation(async () => ({ shift: await getActiveShift(req.user!) }), res, next);
 });
 
+app.get("/api/shifts/records", authenticate, requireModule("shifts"), requireRoles("admin", "manager", "cashier"), (req, res, next) => {
+  handleOperation(() => listShiftRecords(req.user!), res, next);
+});
+
+app.get("/api/shifts/records/:id", authenticate, requireModule("shifts"), requireRoles("admin", "manager", "cashier"), (req, res, next) => {
+  const id = positiveId(req.params.id ?? "");
+  if (!id) { res.status(400).json({ error: "Invalid shift ID." }); return; }
+  handleOperation(() => getShiftRecordDetails(id, req.user!), res, next);
+});
+
 app.get("/api/shifts/close-summary", authenticate, requireModule("shifts"), requireRoles("admin", "manager", "cashier"), (req, res, next) => {
   handleOperation(async () => ({ summary: await getShiftCloseSummary(req.user!) }), res, next);
 });
@@ -1415,6 +1427,15 @@ app.post("/api/shifts/cash-movements", authenticate, requireModule("shifts"), re
   try {
     const input = cashMovementSchema.parse(req.body);
     handleOperation(() => addCashMovement(input, req.user!), res, next, 201);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/shifts/cash-movements/batch", authenticate, requireModule("shifts"), requireRoles("admin", "manager", "cashier"), (req, res, next) => {
+  try {
+    const input = cashMovementsBatchSchema.parse(req.body);
+    handleOperation(() => addCashMovements(input, req.user!), res, next, 201);
   } catch (error) {
     next(error);
   }

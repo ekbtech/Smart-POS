@@ -265,8 +265,11 @@ Only the quantity received is added to stock.
 ## Cashier shifts
 
 - `GET /shifts/active` — the signed-in user's active shift, if any.
-- `POST /shifts/open` — admin, manager, or cashier.
-- `POST /shifts/cash-movements` — record `deposit` or `withdrawal` against the open shift.
+- `GET /shifts/records` — admin and managers see branch shifts; cashiers see their own shift history and summary metrics.
+- `GET /shifts/records/:id` — an authorized branch manager or the cashier who owns the shift can view shift and movement details.
+- `POST /shifts/open` — admin, manager, or cashier; accepts opening cash, optional register, opening notes, and ISO opening date/time.
+- `POST /shifts/cash-movements` — record one `deposit` or `withdrawal` against the open shift.
+- `POST /shifts/cash-movements/batch` — save multiple movements atomically; each row is audited and may include a reference.
 - `POST /shifts/close` — reconcile and close the open shift.
 
 ```json
@@ -279,13 +282,24 @@ Cash movement example:
 { "type": "withdrawal", "amount": "200.00", "description": "Petty cash with approval" }
 ```
 
+Batch cash movements:
+
+```json
+{
+  "items": [
+    { "type": "deposit", "amount": "500.00", "description": "Till float top-up", "reference": "FLOAT-01" },
+    { "type": "withdrawal", "amount": "200.00", "description": "Petty cash" }
+  ]
+}
+```
+
 To close, submit the counted drawer amount:
 
 ```json
 { "actualCash": "6800.00" }
 ```
 
-The close response includes the system-expected cash and the variance.
+The close response includes the system-expected cash and the variance. Expected cash subtracts recorded refunds and approved cash expenses. Migration `030_cashier_shift_details.sql` adds opening notes and movement references.
 
 ## Expenses
 

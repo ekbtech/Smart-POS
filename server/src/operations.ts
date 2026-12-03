@@ -126,13 +126,33 @@ export const customerSchema = z.object({
 export const openShiftSchema = z.object({
   openingCash: z.string().regex(/^\d{1,10}(\.\d{1,2})?$/),
   counterNumber: z.string().trim().max(40).optional(),
+  openingNotes: z.string().trim().max(1000).optional(),
+  openedAt: z.iso.datetime().optional(),
 }).strict();
 export const closeShiftSchema = z.object({ actualCash: z.string().regex(/^\d{1,10}(\.\d{1,2})?$/) }).strict();
 export const cashMovementSchema = z.object({
   type: z.enum(["deposit", "withdrawal"]),
   amount,
   description: z.string().trim().min(3).max(500),
+  reference: z.string().trim().max(100).optional(),
 }).strict();
+export const cashMovementsBatchSchema = z.object({
+  items: z.array(cashMovementSchema).min(1).max(100),
+}).strict();
+
+export function calculateShiftExpectedCash(input: {
+  openingCash: string; cashSales: string; cashIn: string; cashOut: string;
+  cashRefunds: string; cashExpenses: string;
+}): string {
+  return new Decimal(input.openingCash)
+    .plus(input.cashSales)
+    .plus(input.cashIn)
+    .minus(input.cashOut)
+    .minus(input.cashRefunds)
+    .minus(input.cashExpenses)
+    .toDecimalPlaces(2)
+    .toFixed(2);
+}
 
 export const expenseSchema = z.object({
   category: z.string().trim().min(2).max(100),
@@ -1191,9 +1211,10 @@ export async function createCustomer(input: z.infer<typeof customerSchema>, user
 export async function getActiveShift(user: OperationUser) {
   const rows = await query<Array<{
     id: number; opening_cash: string; opened_at: Date; cashier_id: number; branch_name: string;
-    counter_number: string | null;
+    counter_number: string | null; opening_notes: string | null;
   } & RowDataPacket>>(
-    `SELECT cs.id, cs.opening_cash, cs.opened_at, cs.cashier_id, cs.counter_number, b.name AS branch_name
+    `SELECT cs.id, cs.opening_cash, cs.opened_at, cs.cashier_id, cs.counter_number,
+            cs.opening_notes, b.name AS branch_name
      FROM cashier_shifts cs JOIN branches b ON b.id = cs.branch_id
      WHERE cs.branch_id = ? AND cs.cashier_id = ? AND cs.status = 'open' LIMIT 1`,
     [user.branchId, user.id],
@@ -1202,7 +1223,7 @@ export async function getActiveShift(user: OperationUser) {
   return {
     id: rows[0].id, openingCash: rows[0].opening_cash,
     openedAt: rows[0].opened_at.toISOString(), branchName: rows[0].branch_name,
-    counterNumber: rows[0].counter_number,
+    counterNumber: rows[0].counter_number, openingNotes: rows[0].opening_notes,
   };
 }
 
@@ -1215,12 +1236,16 @@ export async function openShift(input: z.infer<typeof openShiftSchema>, user: Op
     );
     if (existing[0]) throw new HttpError(409, "You already have an open shift.");
     const [result] = await connection.execute(
-      "INSERT INTO cashier_shifts (branch_id, cashier_id, counter_number, opening_cash) VALUES (?, ?, ?, ?)",
-      [user.branchId, user.id, input.counterNumber || null, input.openingCash],
+      `INSERT INTO cashier_shifts
+         (branch_id, cashier_id, counter_number, opening_cash, opening_notes, opened_at)
+       VALUES (?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))`,
+      [user.branchId, user.id, input.counterNumber || null, input.openingCash,
+        input.openingNotes || null, input.openedAt ? new Date(input.openedAt) : null],
     );
     const id = (result as { insertId: number }).insertId;
     await writeAudit(connection, user.id, "shift.opened", "shift", id, {
       openingCash: input.openingCash, counterNumber: input.counterNumber || null,
+      openingNotes: input.openingNotes || null, openedAt: input.openedAt ?? null,
     });
       return { id, openingCash: input.openingCash };
     });
@@ -1241,19 +1266,194 @@ export async function addCashMovement(input: z.infer<typeof cashMovementSchema>,
     const shiftId = shifts[0]?.id;
     if (!shiftId) throw new HttpError(409, "Open a cashier shift before recording drawer movements.");
     const [result] = await connection.execute(
-      "INSERT INTO cash_movements (shift_id, movement_type, amount, description, created_by) VALUES (?, ?, ?, ?, ?)",
-      [shiftId, input.type, input.amount, input.description, user.id],
+      `INSERT INTO cash_movements
+         (shift_id, movement_type, amount, description, reference, created_by)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [shiftId, input.type, input.amount, input.description, input.reference || null, user.id],
     );
     const id = (result as { insertId: number }).insertId;
     await writeAudit(connection, user.id, `cash.${input.type}`, "cash_movement", id, {
-      amount: input.amount, description: input.description,
+      amount: input.amount, description: input.description, reference: input.reference || null,
     });
     return { id, shiftId };
   });
 }
 
+export async function addCashMovements(
+  input: z.infer<typeof cashMovementsBatchSchema>,
+  user: OperationUser,
+) {
+  return withTransaction(async (connection) => {
+    const [shifts] = await connection.execute<Array<RowDataPacket & { id: number }>>(
+      "SELECT id FROM cashier_shifts WHERE branch_id = ? AND cashier_id = ? AND status = 'open' FOR UPDATE",
+      [user.branchId, user.id],
+    );
+    const shiftId = shifts[0]?.id;
+    if (!shiftId) throw new HttpError(409, "Open a cashier shift before recording drawer movements.");
+    const saved = [];
+    for (const item of input.items) {
+      const [result] = await connection.execute(
+        `INSERT INTO cash_movements
+           (shift_id, movement_type, amount, description, reference, created_by)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [shiftId, item.type, item.amount, item.description, item.reference || null, user.id],
+      );
+      const id = (result as { insertId: number }).insertId;
+      await writeAudit(connection, user.id, `cash.${item.type}`, "cash_movement", id, {
+        amount: item.amount, description: item.description, reference: item.reference || null,
+      });
+      saved.push({ id, type: item.type, amount: item.amount });
+    }
+    return { shiftId, movements: saved };
+  });
+}
+
+type ShiftRecordRow = RowDataPacket & {
+  id: number; branch_id: number; cashier_id: number; cashier_name: string; counter_number: string | null;
+  opening_cash: string; opening_notes: string | null; opened_at: Date; closed_at: Date | null; status: "open" | "closed";
+  closing_expected: string | null; closing_actual: string | null; total_sales: string; transaction_count: number;
+  cash_sales: string; cash_in: string; cash_out: string; cash_refunds: string; cash_expenses: string;
+};
+
+async function loadShiftRecords(user: OperationUser, shiftId?: number) {
+  const canViewBranch = user.roles.some((role) => ["admin", "manager"].includes(role));
+  const conditions = ["cs.branch_id = ?"];
+  const parameters: number[] = [user.branchId];
+  if (!canViewBranch) {
+    conditions.push("cs.cashier_id = ?");
+    parameters.push(user.id);
+  }
+  if (shiftId !== undefined) {
+    conditions.push("cs.id = ?");
+    parameters.push(shiftId);
+  }
+  return query<ShiftRecordRow[]>(
+    `SELECT cs.id, cs.branch_id, cs.cashier_id, u.name AS cashier_name, cs.counter_number,
+            cs.opening_cash, cs.opening_notes, cs.opened_at, cs.closed_at, cs.status,
+            cs.closing_expected, cs.closing_actual,
+            COALESCE(sales.total_sales, 0) AS total_sales,
+            COALESCE(sales.transaction_count, 0) AS transaction_count,
+            COALESCE(pay.cash_sales, 0) AS cash_sales,
+            COALESCE(mov.cash_in, 0) AS cash_in, COALESCE(mov.cash_out, 0) AS cash_out,
+            COALESCE(ref.cash_refunds, 0) AS cash_refunds,
+            COALESCE(exp.cash_expenses, 0) AS cash_expenses
+     FROM cashier_shifts cs
+     JOIN users u ON u.id = cs.cashier_id
+     LEFT JOIN (
+       SELECT shift_id, SUM(total) AS total_sales, COUNT(*) AS transaction_count
+       FROM sales WHERE status = 'completed' AND shift_id IS NOT NULL GROUP BY shift_id
+     ) sales ON sales.shift_id = cs.id
+     LEFT JOIN (
+       SELECT s.shift_id, SUM(sp.amount) AS cash_sales
+       FROM sales s JOIN sale_payments sp ON sp.sale_id = s.id
+       WHERE s.status = 'completed' AND sp.status = 'completed' AND sp.method = 'cash' AND s.shift_id IS NOT NULL
+       GROUP BY s.shift_id
+     ) pay ON pay.shift_id = cs.id
+     LEFT JOIN (
+       SELECT s.shift_id, SUM(r.total) AS cash_refunds
+       FROM refunds r JOIN sales s ON s.id = r.sale_id
+       WHERE r.status = 'completed' AND s.shift_id IS NOT NULL GROUP BY s.shift_id
+     ) ref ON ref.shift_id = cs.id
+     LEFT JOIN (
+       SELECT shift_id,
+              SUM(CASE WHEN movement_type = 'deposit' THEN amount ELSE 0 END) AS cash_in,
+              SUM(CASE WHEN movement_type = 'withdrawal' THEN amount ELSE 0 END) AS cash_out
+       FROM cash_movements GROUP BY shift_id
+     ) mov ON mov.shift_id = cs.id
+     LEFT JOIN (
+       SELECT shift_id, SUM(amount) AS cash_expenses
+       FROM expenses WHERE payment_method = 'cash' AND status = 'approved'
+       GROUP BY shift_id
+     ) exp ON exp.shift_id = cs.id
+     WHERE ${conditions.join(" AND ")}
+     ORDER BY cs.opened_at DESC, cs.id DESC
+     ${shiftId === undefined ? "" : "LIMIT 1"}`,
+    parameters,
+  );
+}
+
+function mapShiftRecord(row: ShiftRecordRow) {
+  const calculatedExpected = calculateShiftExpectedCash({
+    openingCash: row.opening_cash,
+    cashSales: row.cash_sales,
+    cashIn: row.cash_in,
+    cashOut: row.cash_out,
+    cashRefunds: row.cash_refunds,
+    cashExpenses: row.cash_expenses,
+  });
+  const expectedCash = row.closing_expected ?? calculatedExpected;
+  const difference = row.closing_actual === null
+    ? null
+    : new Decimal(row.closing_actual).minus(expectedCash).toDecimalPlaces(2).toFixed(2);
+  return {
+    id: row.id,
+    shiftNumber: `SH-${String(row.id).padStart(6, "0")}`,
+    cashierId: row.cashier_id,
+    cashier: row.cashier_name,
+    register: row.counter_number,
+    openingCash: row.opening_cash,
+    openingNotes: row.opening_notes,
+    openedAt: row.opened_at.toISOString(),
+    closedAt: row.closed_at?.toISOString() ?? null,
+    status: row.status,
+    totalSales: row.total_sales,
+    transactionCount: Number(row.transaction_count),
+    cashSales: row.cash_sales,
+    cashIn: row.cash_in,
+    cashOut: row.cash_out,
+    cashRefunds: row.cash_refunds,
+    cashExpenses: row.cash_expenses,
+    expectedCash,
+    actualCash: row.closing_actual,
+    difference,
+  };
+}
+
+export async function listShiftRecords(user: OperationUser) {
+  const rows = await loadShiftRecords(user);
+  const shifts = rows.map(mapShiftRecord);
+  const sum = (field: "cashSales" | "totalSales" | "cashIn" | "cashOut") =>
+    shifts.reduce((total, shift) => total.plus(shift[field]), new Decimal(0)).toDecimalPlaces(2).toFixed(2);
+  const activeShifts = shifts.filter((shift) => shift.status === "open").length;
+  return {
+    shifts,
+    metrics: {
+      activeShifts,
+      totalCashSales: sum("cashSales"),
+      totalShiftSales: sum("totalSales"),
+      cashIn: sum("cashIn"),
+      cashOut: sum("cashOut"),
+      pendingReconciliation: activeShifts,
+      closedShifts: shifts.filter((shift) => shift.status === "closed").length,
+    },
+  };
+}
+
+export async function getShiftRecordDetails(id: number, user: OperationUser) {
+  const rows = await loadShiftRecords(user, id);
+  if (!rows[0]) throw new HttpError(404, "Cashier shift not found.");
+  const movements = await query<Array<RowDataPacket & {
+    id: number; movement_type: "deposit" | "withdrawal"; amount: string; description: string;
+    reference: string | null; created_by_name: string; created_at: Date;
+  }>>(
+    `SELECT cm.id, cm.movement_type, cm.amount, cm.description, cm.reference,
+            u.name AS created_by_name, cm.created_at
+     FROM cash_movements cm JOIN users u ON u.id = cm.created_by
+     WHERE cm.shift_id = ? ORDER BY cm.created_at DESC, cm.id DESC`,
+    [id],
+  );
+  return {
+    shift: mapShiftRecord(rows[0]),
+    movements: movements.map((movement) => ({
+      id: movement.id, type: movement.movement_type, amount: movement.amount,
+      reason: movement.description, reference: movement.reference,
+      recordedBy: movement.created_by_name, createdAt: movement.created_at.toISOString(),
+    })),
+  };
+}
+
 export async function getShiftCloseSummary(user: OperationUser) {
-  const [shifts] = await query<Array<{
+  const shifts = await query<Array<{
     id: number; opening_cash: string;
   } & RowDataPacket>>(
     "SELECT id, opening_cash FROM cashier_shifts WHERE branch_id = ? AND cashier_id = ? AND status = 'open' LIMIT 1",
@@ -1261,13 +1461,13 @@ export async function getShiftCloseSummary(user: OperationUser) {
   );
   if (!shifts[0]) throw new HttpError(409, "There is no open cashier shift.");
   const shiftId = shifts[0].id;
-  const [totals] = await query<Array<{
+  const totals = await query<Array<{
     total_sales: string; transaction_count: number;
   } & RowDataPacket>>(
     "SELECT COALESCE(SUM(total), 0) AS total_sales, COUNT(*) AS transaction_count FROM sales WHERE shift_id = ? AND status = 'completed'",
     [shiftId],
   );
-  const [payments] = await query<Array<{
+  const payments = await query<Array<{
     cash_sales: string; card_sales: string; mobile_sales: string; bank_transfer_sales: string;
   } & RowDataPacket>>(
     `SELECT
@@ -1279,28 +1479,30 @@ export async function getShiftCloseSummary(user: OperationUser) {
      WHERE s.shift_id = ? AND s.status = 'completed' AND sp.status = 'completed'`,
     [shiftId],
   );
-  const [refunds] = await query<Array<{ refunds: string } & RowDataPacket>>(
+  const refunds = await query<Array<{ refunds: string } & RowDataPacket>>(
     `SELECT COALESCE(SUM(r.total), 0) AS refunds
      FROM refunds r JOIN sales s ON s.id = r.sale_id
      WHERE r.branch_id = ? AND s.shift_id = ? AND r.status = 'completed'`,
     [user.branchId, shiftId],
   );
-  const [cashMovements] = await query<Array<{ deposits: string; withdrawals: string } & RowDataPacket>>(
+  const cashMovements = await query<Array<{ deposits: string; withdrawals: string } & RowDataPacket>>(
     `SELECT COALESCE(SUM(CASE WHEN movement_type='deposit' THEN amount ELSE 0 END),0) AS deposits,
             COALESCE(SUM(CASE WHEN movement_type='withdrawal' THEN amount ELSE 0 END),0) AS withdrawals
      FROM cash_movements WHERE shift_id=?`,
     [shiftId],
   );
-  const [expenses] = await query<Array<{ amount: string } & RowDataPacket>>(
+  const expenses = await query<Array<{ amount: string } & RowDataPacket>>(
     "SELECT COALESCE(SUM(amount),0) AS amount FROM expenses WHERE shift_id=? AND payment_method='cash' AND status='approved'",
     [shiftId],
   );
-  const expected = new Decimal(shifts[0].opening_cash)
-    .plus(payments[0]?.cash_sales ?? 0)
-    .plus(cashMovements[0]?.deposits ?? 0)
-    .minus(cashMovements[0]?.withdrawals ?? 0)
-    .minus(expenses[0]?.amount ?? 0)
-    .toDecimalPlaces(2);
+  const expected = calculateShiftExpectedCash({
+    openingCash: shifts[0].opening_cash,
+    cashSales: payments[0]?.cash_sales ?? "0.00",
+    cashIn: cashMovements[0]?.deposits ?? "0.00",
+    cashOut: cashMovements[0]?.withdrawals ?? "0.00",
+    cashRefunds: refunds[0]?.refunds ?? "0.00",
+    cashExpenses: expenses[0]?.amount ?? "0.00",
+  });
   return {
     totalSales: totals[0]?.total_sales ?? "0.00",
     cashSales: payments[0]?.cash_sales ?? "0.00",
@@ -1308,8 +1510,11 @@ export async function getShiftCloseSummary(user: OperationUser) {
     mobileMoneySales: payments[0]?.mobile_sales ?? "0.00",
     bankTransferSales: payments[0]?.bank_transfer_sales ?? "0.00",
     refunds: refunds[0]?.refunds ?? "0.00",
+    cashIn: cashMovements[0]?.deposits ?? "0.00",
+    cashOut: cashMovements[0]?.withdrawals ?? "0.00",
+    cashExpenses: expenses[0]?.amount ?? "0.00",
     transactionCount: Number(totals[0]?.transaction_count ?? 0),
-    expectedCash: expected.toFixed(2),
+    expectedCash: expected,
   };
 }
 
@@ -1346,22 +1551,30 @@ export async function closeShift(input: z.infer<typeof closeShiftSchema>, user: 
       "SELECT COALESCE(SUM(amount), 0) AS amount FROM expenses WHERE shift_id = ? AND payment_method = 'cash' AND status = 'approved'",
       [shift.id],
     );
-    const expected = new Decimal(shift.opening_cash)
-      .plus(cashSales[0]?.amount ?? 0)
-      .plus(cashMovements[0]?.deposits ?? 0)
-      .minus(cashMovements[0]?.withdrawals ?? 0)
-      .minus(cashExpenses[0]?.amount ?? 0)
-      .toDecimalPlaces(2);
+    const [cashRefunds] = await connection.execute<Array<RowDataPacket & { amount: string }>>(
+      `SELECT COALESCE(SUM(r.total), 0) AS amount FROM refunds r
+       JOIN sales s ON s.id = r.sale_id
+       WHERE s.shift_id = ? AND s.status = 'completed' AND r.status = 'completed'`,
+      [shift.id],
+    );
+    const expected = calculateShiftExpectedCash({
+      openingCash: shift.opening_cash,
+      cashSales: cashSales[0]?.amount ?? "0.00",
+      cashIn: cashMovements[0]?.deposits ?? "0.00",
+      cashOut: cashMovements[0]?.withdrawals ?? "0.00",
+      cashRefunds: cashRefunds[0]?.amount ?? "0.00",
+      cashExpenses: cashExpenses[0]?.amount ?? "0.00",
+    });
     const actual = new Decimal(input.actualCash);
     const variance = actual.minus(expected).toDecimalPlaces(2);
     await connection.execute(
       "UPDATE cashier_shifts SET closing_expected = ?, closing_actual = ?, status = 'closed', closed_at = NOW() WHERE id = ?",
-      [expected.toFixed(2), actual.toFixed(2), shift.id],
+      [expected, actual.toFixed(2), shift.id],
     );
     await writeAudit(connection, user.id, "shift.closed", "shift", shift.id, {
-      expected: expected.toFixed(2), actual: actual.toFixed(2), variance: variance.toFixed(2),
+      expected, actual: actual.toFixed(2), variance: variance.toFixed(2),
     });
-    return { id: shift.id, expected: expected.toFixed(2), actual: actual.toFixed(2), variance: variance.toFixed(2) };
+    return { id: shift.id, expected, actual: actual.toFixed(2), variance: variance.toFixed(2) };
   });
 }
 
