@@ -23,6 +23,8 @@ import {
 } from "./thermal-printer";
 import { createUuid } from "./uuid";
 import { listOfflineSales, removeOfflineSale, saveOfflineSale, updateOfflineSale, type OfflineSaleRecord } from "./offline";
+import { SpreadsheetGrid } from "./SpreadsheetGrid";
+import { NavigationLoadingOverlay, PageLoadErrorBoundary, StationeryLoadingScreen } from "./StationeryLoadingScreen";
 
 const ReportsCharts = lazy(() => import("./ReportsCharts"));
 const DashboardSalesChart = lazy(() => import("./DashboardSalesChart"));
@@ -485,87 +487,92 @@ function App() {
 
 function AuthenticatedApp() {
   const query = useQueryClient();
+  const location = useLocation();
   const me = useQuery({
     queryKey: ["me"],
     queryFn: async () => (await api.get<{ user: User }>("/auth/me")).data.user,
   });
-  if (me.isPending) return <div className="boot-screen"><div className="brand-mark">s</div><span>Opening your workspace…</span></div>;
+  if (me.isPending) return <StationeryLoadingScreen />;
   if (!me.data) return <LoginPage onLogin={(user) => {
     query.setQueryData(["me"], user);
   }} />;
   if (me.data.mustChangePassword) return <ChangePasswordPage />;
   return (
-    <Routes>
-      <Route element={<AppShell user={me.data} />}>
-        <Route index element={<LandingRoute user={me.data} />} />
-        <Route path="/pos" element={<PermissionRoute module="pos" user={me.data}><PosEntryPage user={me.data} /></PermissionRoute>} />
-        <Route path="/mpesa-payments" element={me.data.modules?.includes("pos")
-          && me.data.roles.some((role) => ["admin", "manager", "cashier"].includes(role))
-          ? <MpesaPaymentsPage user={me.data} />
-          : <AccessDeniedPage />} />
-        <Route path="/products" element={<PermissionRoute module="products" user={me.data}><ProductsLayout user={me.data} /></PermissionRoute>}>
-          <Route index element={<Navigate to={canManageProducts(me.data) ? "/products/add" : "/products/list"} replace />} />
-          <Route path="add" element={canManageProducts(me.data)
-            ? <ProductsPage user={me.data} mode="add" />
-            : <AccessDeniedPage />} />
-          <Route path="list" element={<ProductsPage user={me.data} mode="list" />} />
-        </Route>
-        <Route path="/inventory" element={<PermissionRoute module="inventory" user={me.data}><InventoryPage user={me.data} /></PermissionRoute>} />
-        <Route path="/purchases" element={<PermissionRoute module="purchases" user={me.data}><PurchasingLayout user={me.data} /></PermissionRoute>}>
-          <Route index element={<Navigate to="approvals" replace />} />
-          <Route path="approvals" element={<PurchasesPage user={me.data} view="approvals" />} />
-          <Route path="notifications" element={<PurchasesPage user={me.data} view="notifications" />} />
-          <Route path="manual-order" element={canCreateManualPurchaseOrder(me.data)
-            ? <PurchasesPage user={me.data} view="manual-order" />
-            : <AccessDeniedPage />} />
-          <Route path="orders" element={<PurchasesPage user={me.data} view="orders" />} />
-        </Route>
-        <Route path="/business-partners" element={<BusinessPartnersLayout user={me.data} />}>
-          <Route index element={<BusinessPartnersLanding user={me.data} />} />
-          <Route path="customers" element={<PermissionRoute module="customers" user={me.data}><CustomersPage user={me.data} /></PermissionRoute>} />
-          <Route path="suppliers" element={<PermissionRoute module="suppliers" user={me.data}><SuppliersPage user={me.data} /></PermissionRoute>} />
-        </Route>
-        <Route path="/customers" element={<Navigate to="/business-partners/customers" replace />} />
-        <Route path="/suppliers" element={<Navigate to="/business-partners/suppliers" replace />} />
-        <Route path="/shifts" element={<PermissionRoute module="shifts" user={me.data}><ShiftsLayout /></PermissionRoute>}>
-          <Route index element={<Navigate to="overview" replace />} />
-          <Route path="overview" element={<ShiftsPage user={me.data} view="overview" />} />
-          <Route path="open" element={<ShiftsPage user={me.data} view="open" />} />
-          <Route path="active" element={<ShiftsPage user={me.data} view="active" />} />
-          <Route path="cash-movements" element={<ShiftsPage user={me.data} view="cash-movements" />} />
-          <Route path="reconciliation" element={<ShiftsPage user={me.data} view="reconciliation" />} />
-          <Route path="history" element={<ShiftsPage user={me.data} view="history" />} />
-        </Route>
-        <Route path="/cashier-monitor" element={me.data.modules?.includes("cashier_monitoring") && me.data.roles.some((role) => ["admin", "manager"].includes(role))
-          ? <Suspense fallback={<div className="boot-screen">Loading cashier monitoring…</div>}><CashierMonitoringPage user={me.data} /></Suspense>
-          : <AccessDeniedPage />} />
-        <Route path="/expenses" element={<PermissionRoute module="expenses" user={me.data}><ExpensesPage user={me.data} /></PermissionRoute>} />
-        <Route path="/reports" element={<PermissionRoute module="reports" user={me.data}><ReportsPage user={me.data} /></PermissionRoute>} />
-        <Route path="/reports/daily" element={<PermissionRoute module="reports" user={me.data}><DailyEvaluationPage user={me.data} /></PermissionRoute>} />
-        <Route path="/sales" element={me.data.modules?.includes("sales") && hasTransactionHistoryAccess(me.data)
-          ? <SalesPage user={me.data} />
-          : <AccessDeniedPage />} />
-        <Route path="/branches" element={<PermissionRoute module="branches" user={me.data}><BranchesPage /></PermissionRoute>} />
-        <Route path="/settings" element={<SettingsLayout user={me.data} />}>
-          <Route index element={<SettingsLanding user={me.data} />} />
-          <Route path="notifications" element={<PermissionRoute module="notifications" user={me.data}><NotificationsPage user={me.data} /></PermissionRoute>} />
-          <Route path="user-management" element={<AdminPermissionRoute user={me.data}><StaffPage user={me.data} /></AdminPermissionRoute>} />
-          <Route path="price-history" element={<PermissionRoute module="price_history" user={me.data}><PriceHistoryPage /></PermissionRoute>} />
-          <Route path="backups" element={<PermissionRoute module="backups" user={me.data}><BackupsPage /></PermissionRoute>} />
-          <Route path="offline-sync" element={<PermissionRoute module="sync_monitor" user={me.data}><OfflineSyncPage /></PermissionRoute>} />
-          <Route path="recycle-bin" element={<AdminRoleRoute user={me.data}><RecycleBinPage /></AdminRoleRoute>} />
-        </Route>
-        <Route path="/staff" element={<Navigate to="/settings/user-management" replace />} />
-        <Route path="/notifications" element={<Navigate to="/settings/notifications" replace />} />
-        <Route path="/price-history" element={<Navigate to="/settings/price-history" replace />} />
-        <Route path="/backups" element={<Navigate to="/settings/backups" replace />} />
-        <Route path="/sync-monitor" element={<Navigate to="/settings/offline-sync" replace />} />
-        <Route path="/receipts" element={<PermissionRoute module="receipts" user={me.data}><ElectronicReceiptsPage user={me.data} /></PermissionRoute>} />
-        <Route path="/comparisons" element={<PermissionRoute module="comparisons" user={me.data}><ComparisonsPage /></PermissionRoute>} />
-        <Route path="/access-denied" element={<AccessDeniedPage />} />
-        <Route path="*" element={<Navigate to="/" replace />} />
-      </Route>
-    </Routes>
+    <PageLoadErrorBoundary key={location.pathname}>
+      <Suspense fallback={<StationeryLoadingScreen />}>
+        <Routes>
+          <Route element={<AppShell user={me.data} />}>
+            <Route index element={<LandingRoute user={me.data} />} />
+            <Route path="/pos" element={<PermissionRoute module="pos" user={me.data}><PosEntryPage user={me.data} /></PermissionRoute>} />
+            <Route path="/mpesa-payments" element={me.data.modules?.includes("pos")
+              && me.data.roles.some((role) => ["admin", "manager", "cashier"].includes(role))
+              ? <MpesaPaymentsPage user={me.data} />
+              : <AccessDeniedPage />} />
+            <Route path="/products" element={<PermissionRoute module="products" user={me.data}><ProductsLayout user={me.data} /></PermissionRoute>}>
+              <Route index element={<Navigate to={canManageProducts(me.data) ? "/products/add" : "/products/list"} replace />} />
+              <Route path="add" element={canManageProducts(me.data)
+                ? <ProductsPage user={me.data} mode="add" />
+                : <AccessDeniedPage />} />
+              <Route path="list" element={<ProductsPage user={me.data} mode="list" />} />
+            </Route>
+            <Route path="/inventory" element={<PermissionRoute module="inventory" user={me.data}><InventoryPage user={me.data} /></PermissionRoute>} />
+            <Route path="/purchases" element={<PermissionRoute module="purchases" user={me.data}><PurchasingLayout user={me.data} /></PermissionRoute>}>
+              <Route index element={<Navigate to="approvals" replace />} />
+              <Route path="approvals" element={<PurchasesPage user={me.data} view="approvals" />} />
+              <Route path="notifications" element={<PurchasesPage user={me.data} view="notifications" />} />
+              <Route path="manual-order" element={canCreateManualPurchaseOrder(me.data)
+                ? <PurchasesPage user={me.data} view="manual-order" />
+                : <AccessDeniedPage />} />
+              <Route path="orders" element={<PurchasesPage user={me.data} view="orders" />} />
+            </Route>
+            <Route path="/business-partners" element={<BusinessPartnersLayout user={me.data} />}>
+              <Route index element={<BusinessPartnersLanding user={me.data} />} />
+              <Route path="customers" element={<PermissionRoute module="customers" user={me.data}><CustomersPage user={me.data} /></PermissionRoute>} />
+              <Route path="suppliers" element={<PermissionRoute module="suppliers" user={me.data}><SuppliersPage user={me.data} /></PermissionRoute>} />
+            </Route>
+            <Route path="/customers" element={<Navigate to="/business-partners/customers" replace />} />
+            <Route path="/suppliers" element={<Navigate to="/business-partners/suppliers" replace />} />
+            <Route path="/shifts" element={<PermissionRoute module="shifts" user={me.data}><ShiftsLayout /></PermissionRoute>}>
+              <Route index element={<Navigate to="overview" replace />} />
+              <Route path="overview" element={<ShiftsPage user={me.data} view="overview" />} />
+              <Route path="open" element={<ShiftsPage user={me.data} view="open" />} />
+              <Route path="active" element={<ShiftsPage user={me.data} view="active" />} />
+              <Route path="cash-movements" element={<ShiftsPage user={me.data} view="cash-movements" />} />
+              <Route path="reconciliation" element={<ShiftsPage user={me.data} view="reconciliation" />} />
+              <Route path="history" element={<ShiftsPage user={me.data} view="history" />} />
+            </Route>
+            <Route path="/cashier-monitor" element={me.data.modules?.includes("cashier_monitoring") && me.data.roles.some((role) => ["admin", "manager"].includes(role))
+              ? <Suspense fallback={<StationeryLoadingScreen />}><CashierMonitoringPage user={me.data} /></Suspense>
+              : <AccessDeniedPage />} />
+            <Route path="/expenses" element={<PermissionRoute module="expenses" user={me.data}><ExpensesPage user={me.data} /></PermissionRoute>} />
+            <Route path="/reports" element={<PermissionRoute module="reports" user={me.data}><ReportsPage user={me.data} /></PermissionRoute>} />
+            <Route path="/reports/daily" element={<PermissionRoute module="reports" user={me.data}><DailyEvaluationPage user={me.data} /></PermissionRoute>} />
+            <Route path="/sales" element={me.data.modules?.includes("sales") && hasTransactionHistoryAccess(me.data)
+              ? <SalesPage user={me.data} />
+              : <AccessDeniedPage />} />
+            <Route path="/branches" element={<PermissionRoute module="branches" user={me.data}><BranchesPage /></PermissionRoute>} />
+            <Route path="/settings" element={<SettingsLayout user={me.data} />}>
+              <Route index element={<SettingsLanding user={me.data} />} />
+              <Route path="notifications" element={<PermissionRoute module="notifications" user={me.data}><NotificationsPage user={me.data} /></PermissionRoute>} />
+              <Route path="user-management" element={<AdminPermissionRoute user={me.data}><StaffPage user={me.data} /></AdminPermissionRoute>} />
+              <Route path="price-history" element={<PermissionRoute module="price_history" user={me.data}><PriceHistoryPage /></PermissionRoute>} />
+              <Route path="backups" element={<PermissionRoute module="backups" user={me.data}><BackupsPage /></PermissionRoute>} />
+              <Route path="offline-sync" element={<PermissionRoute module="sync_monitor" user={me.data}><OfflineSyncPage /></PermissionRoute>} />
+              <Route path="recycle-bin" element={<AdminRoleRoute user={me.data}><RecycleBinPage /></AdminRoleRoute>} />
+            </Route>
+            <Route path="/staff" element={<Navigate to="/settings/user-management" replace />} />
+            <Route path="/notifications" element={<Navigate to="/settings/notifications" replace />} />
+            <Route path="/price-history" element={<Navigate to="/settings/price-history" replace />} />
+            <Route path="/backups" element={<Navigate to="/settings/backups" replace />} />
+            <Route path="/sync-monitor" element={<Navigate to="/settings/offline-sync" replace />} />
+            <Route path="/receipts" element={<PermissionRoute module="receipts" user={me.data}><ElectronicReceiptsPage user={me.data} /></PermissionRoute>} />
+            <Route path="/comparisons" element={<PermissionRoute module="comparisons" user={me.data}><ComparisonsPage /></PermissionRoute>} />
+            <Route path="/access-denied" element={<AccessDeniedPage />} />
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Route>
+        </Routes>
+      </Suspense>
+    </PageLoadErrorBoundary>
   );
 }
 
@@ -805,6 +812,8 @@ function AppShell({ user }: { user: User }) {
   };
   const pageLabel = pageLabels[location.pathname] ?? (location.pathname.startsWith("/shifts/") ? "Cashier shifts" : undefined);
   return (
+    <>
+    <NavigationLoadingOverlay pathname={location.pathname} />
     <div className={`app-frame${mobileSidebarOpen ? " is-mobile-nav-open" : ""}`}>
       <aside className="sidebar" id="workspace-sidebar">
         <Link to="/" className="brand"><span className="brand-mark">s</span><span>smart<strong>pos</strong></span></Link>
@@ -846,6 +855,7 @@ function AppShell({ user }: { user: User }) {
         <Outlet />
       </main>
     </div>
+    </>
   );
 }
 
@@ -2083,6 +2093,19 @@ function InventoryPage({ user }: { user: User }) {
   });
   const takeCompleteEnabled = Boolean(selectedTake.data?.items.length)
     && selectedTake.data!.items.every((item) => /^\d{1,9}(\.\d{1,3})?$/.test(counts[item.productId] ?? item.countedQuantity ?? ""));
+  const stockCountTotals = selectedTake.data?.items.reduce((totals, item) => {
+    const rawCount = counts[item.productId] ?? item.countedQuantity ?? "";
+    const expected = Number(item.expectedQuantity);
+    const counted = Number(rawCount);
+    return {
+      expected: totals.expected + expected,
+      counted: totals.counted + (Number.isFinite(counted) ? counted : 0),
+    };
+  }, { expected: 0, counted: 0 });
+  const transferQuantityTotal = transferLines.reduce((total, item) => {
+    const quantity = Number(item.quantity);
+    return total + (Number.isFinite(quantity) && quantity > 0 ? quantity : 0);
+  }, 0);
   const transferCreateEnabled = Boolean(transferDestinationId)
     && transferLines.length > 0
     && transferLines.every((item) => /^[1-9]\d*$/.test(item.productId) && /^\d{1,9}(\.\d{1,3})?$/.test(item.quantity) && Number(item.quantity) > 0);
@@ -2091,6 +2114,15 @@ function InventoryPage({ user }: { user: User }) {
       const value = receivedQuantities[item.productId] ?? item.quantityDispatched ?? "";
       return /^\d{1,9}(\.\d{1,3})?$/.test(value) && Number(value) <= Number(item.quantityDispatched);
     });
+  const transferReceivingTotals = selectedTransfer.data?.items.reduce((totals, item) => {
+    const receiving = Number(receivedQuantities[item.productId] ?? item.quantityDispatched ?? "0");
+    return {
+      requested: totals.requested + Number(item.quantityRequested),
+      dispatched: totals.dispatched + Number(item.quantityDispatched ?? 0),
+      received: totals.received + Number(item.quantityReceived ?? 0),
+      receiving: totals.receiving + (Number.isFinite(receiving) && receiving > 0 ? receiving : 0),
+    };
+  }, { requested: 0, dispatched: 0, received: 0, receiving: 0 });
   const filteredInventory = (inventory.data?.items ?? [])
     .filter((item) => {
       const available = Number(item.available);
@@ -2187,13 +2219,36 @@ function InventoryPage({ user }: { user: User }) {
         {transferBranches.data?.length ? <form className="operation-form" onSubmit={(event) => { event.preventDefault(); setError(""); createTransfer.mutate(); }}>
           <label>Destination branch<select value={transferDestinationId} onChange={(event) => setTransferDestinationId(event.target.value)} required><option value="">Select branch</option>{transferBranches.data.map((branch) => <option value={branch.id} key={branch.id}>{branch.name} · {branch.code}</option>)}</select></label>
           <label>Notes<input value={transferNotes} onChange={(event) => setTransferNotes(event.target.value)} maxLength={500} placeholder="Optional transfer notes" /></label>
-          {transferLines.map((item, index) => <div className="transfer-form-line" key={index}>
-            <label>Product<select value={item.productId} onChange={(event) => setTransferLines((current) => current.map((line, lineIndex) => lineIndex === index ? { ...line, productId: event.target.value } : line))} required><option value="">Select product</option>{transferProducts.data?.map((product) => <option value={product.id} key={product.id}>{product.name} · {product.sku} · {Number(product.stock).toFixed(3)} available</option>)}</select></label>
-            <label>Quantity<input type="number" min="0.001" step="0.001" value={item.quantity} onChange={(event) => setTransferLines((current) => current.map((line, lineIndex) => lineIndex === index ? { ...line, quantity: event.target.value } : line))} required /></label>
-            {transferLines.length > 1 && <button className="small-action" type="button" onClick={() => setTransferLines((current) => current.filter((_, lineIndex) => lineIndex !== index))}>Remove</button>}
-          </div>)}
+          <div className="product-table-wrap spreadsheet-grid-wrap transfer-entry-grid-wrap">
+            <SpreadsheetGrid className="transfer-entry-grid" onAddRow={() => {
+              if (transferLines.length < 100) setTransferLines((current) => [...current, { productId: "", quantity: "1" }]);
+            }}>
+              <thead><tr><th>No.</th><th>Product</th><th>Available</th><th>Quantity</th><th>Action</th></tr></thead>
+              <tbody>{transferLines.map((item, index) => {
+                const product = transferProducts.data?.find((candidate) => String(candidate.id) === item.productId);
+                return <tr key={`transfer-row-${index}`}>
+                  <td>{index + 1}</td>
+                  <td><select aria-label={`Product for transfer row ${index + 1}`} value={item.productId}
+                    onChange={(event) => setTransferLines((current) => current.map((line, lineIndex) =>
+                      lineIndex === index ? { ...line, productId: event.target.value } : line))} required>
+                    <option value="">Select product</option>
+                    {transferProducts.data?.map((productOption) => <option value={productOption.id} key={productOption.id}>
+                      {productOption.name} · {productOption.sku}
+                    </option>)}
+                  </select></td>
+                  <td>{product ? `${Number(product.stock).toFixed(3)} ${product.unit}` : "—"}</td>
+                  <td><input aria-label={`Quantity for transfer row ${index + 1}`} type="number" min="0.001" step="0.001"
+                    value={item.quantity} onChange={(event) => setTransferLines((current) => current.map((line, lineIndex) =>
+                      lineIndex === index ? { ...line, quantity: event.target.value } : line))} required /></td>
+                  <td><button className="small-action reject-action" type="button" disabled={transferLines.length <= 1}
+                    onClick={() => setTransferLines((current) => current.filter((_line, lineIndex) => lineIndex !== index))}>Remove</button></td>
+                </tr>;
+              })}</tbody>
+              <tfoot><tr><th colSpan={3}>Total quantity to transfer</th><th>{transferQuantityTotal.toLocaleString("en-KE", { maximumFractionDigits: 3 })}</th><td /></tr></tfoot>
+            </SpreadsheetGrid>
+          </div>
           <div className="transfer-form-actions">
-            <button className="small-action" type="button" onClick={() => setTransferLines((current) => [...current, { productId: "", quantity: "1" }])} disabled={transferLines.length >= 100}>Add product</button>
+            <button className="small-action" type="button" onClick={() => setTransferLines((current) => [...current, { productId: "", quantity: "1" }])} disabled={transferLines.length >= 100}>Add Row</button>
             <button className="button button-dark" disabled={!transferCreateEnabled || createTransfer.isPending}>{createTransfer.isPending ? "Saving…" : "Create draft transfer"}</button>
           </div>
           <p className="operation-note">Stock moves only when the source branch dispatches. The destination branch records received quantities and any shortage.</p>
@@ -2218,14 +2273,19 @@ function InventoryPage({ user }: { user: User }) {
           {selectedTransfer.isError && <ErrorBanner message={getErrorMessage(selectedTransfer.error)} onRetry={() => void selectedTransfer.refetch()} />}
           {selectedTransfer.data && <>
             <p className="operation-note">{selectedTransfer.data.sourceBranch} → {selectedTransfer.data.destinationBranch}{selectedTransfer.data.notes ? ` · ${selectedTransfer.data.notes}` : ""}</p>
-            <div className="product-table-wrap"><table className="product-table"><thead><tr><th>PRODUCT</th><th>REQUESTED / SENT</th><th>RECEIVED</th>{selectedTransfer.data.status === "in_transit" && selectedTransfer.data.destinationBranchId === user.branchId && <th>RECEIVING COUNT</th>}</tr></thead><tbody>
+            <div className="product-table-wrap spreadsheet-grid-wrap"><SpreadsheetGrid className="transfer-receiving-grid"><thead><tr><th>PRODUCT</th><th>REQUESTED / SENT</th><th>RECEIVED</th>{selectedTransfer.data.status === "in_transit" && selectedTransfer.data.destinationBranchId === user.branchId && <th>RECEIVING COUNT</th>}</tr></thead><tbody>
               {selectedTransfer.data.items.map((item) => <tr key={item.productId}>
                 <td><div className="report-product"><strong>{item.name}</strong><small>{item.sku} · {item.unit}</small></div></td>
                 <td>{Number(item.quantityRequested).toFixed(3)} / {item.quantityDispatched === null ? "—" : Number(item.quantityDispatched).toFixed(3)}</td>
                 <td>{item.quantityReceived === null ? "—" : <>{Number(item.quantityReceived).toFixed(3)}{item.quantityVariance && Number(item.quantityVariance) !== 0 ? ` (${Number(item.quantityVariance).toFixed(3)})` : ""}</>}</td>
                 {selectedTransfer.data.status === "in_transit" && selectedTransfer.data.destinationBranchId === user.branchId && <td><input aria-label={`Received ${item.name}`} type="number" min="0" max={item.quantityDispatched ?? undefined} step="0.001" value={receivedQuantities[item.productId] ?? item.quantityDispatched ?? ""} onChange={(event) => setReceivedQuantities((current) => ({ ...current, [item.productId]: event.target.value }))} /></td>}
               </tr>)}
-            </tbody></table></div>
+            </tbody><tfoot><tr><th>Total</th>
+              <th>{transferReceivingTotals?.requested.toFixed(3) ?? "0.000"} / {transferReceivingTotals?.dispatched.toFixed(3) ?? "0.000"}</th>
+              <th>{transferReceivingTotals?.received.toFixed(3) ?? "0.000"}</th>
+              {selectedTransfer.data.status === "in_transit" && selectedTransfer.data.destinationBranchId === user.branchId
+                && <th>{transferReceivingTotals?.receiving.toFixed(3) ?? "0.000"}</th>}
+            </tr></tfoot></SpreadsheetGrid></div>
             {selectedTransfer.data.status === "in_transit" && selectedTransfer.data.destinationBranchId === user.branchId && <button className="button button-dark" onClick={() => receiveTransfer.mutate()} disabled={!transferReceiveEnabled || receiveTransfer.isPending}>{receiveTransfer.isPending ? "Recording receipt…" : "Confirm receipt"}</button>}
           </>}
         </div>}
@@ -2239,9 +2299,23 @@ function InventoryPage({ user }: { user: User }) {
         {selectedTakeId !== null && <div className="stock-count-editor">
           <div className="panel-heading"><div><div className="eyebrow">DRAFT STOCK COUNT</div><h2>{selectedTake.data?.title ?? "Loading count…"}</h2></div><button className="small-action" onClick={() => setSelectedTakeId(null)}>Close</button></div>
           {selectedTake.isError && <ErrorBanner message={getErrorMessage(selectedTake.error)} onRetry={() => void selectedTake.refetch()} />}
-          {selectedTake.data && <div className="product-table-wrap"><table className="product-table"><thead><tr><th>PRODUCT</th><th>SYSTEM QTY</th><th>PHYSICAL COUNT</th></tr></thead><tbody>
-            {selectedTake.data.items.map((item) => <tr key={item.productId}><td><div className="report-product"><strong>{item.name}</strong><small>{item.sku} · {item.unit}</small></div></td><td>{Number(item.expectedQuantity).toLocaleString("en-KE")}</td><td><input aria-label={`Count ${item.name}`} type="number" min="0" step="0.001" value={counts[item.productId] ?? item.countedQuantity ?? ""} onChange={(event) => setCounts((current) => ({ ...current, [item.productId]: event.target.value }))} /></td></tr>)}
-          </tbody></table></div>}
+          {selectedTake.data && <div className="product-table-wrap spreadsheet-grid-wrap"><SpreadsheetGrid className="stock-count-grid"><thead><tr><th>PRODUCT</th><th>SYSTEM QTY</th><th>PHYSICAL COUNT</th><th>VARIANCE</th></tr></thead><tbody>
+            {selectedTake.data.items.map((item) => {
+              const rawCount = counts[item.productId] ?? item.countedQuantity ?? "";
+              const counted = Number(rawCount);
+              const variance = rawCount && Number.isFinite(counted) ? counted - Number(item.expectedQuantity) : null;
+              return <tr key={item.productId}>
+                <td><div className="report-product"><strong>{item.name}</strong><small>{item.sku} · {item.unit}</small></div></td>
+                <td>{Number(item.expectedQuantity).toLocaleString("en-KE")}</td>
+                <td><input aria-label={`Count ${item.name}`} type="number" min="0" step="0.001" value={rawCount}
+                  onChange={(event) => setCounts((current) => ({ ...current, [item.productId]: event.target.value }))} /></td>
+                <td>{variance === null ? "—" : variance.toFixed(3)}</td>
+              </tr>;
+            })}
+          </tbody><tfoot><tr><th>Total</th><th>{stockCountTotals?.expected.toFixed(3) ?? "0.000"}</th>
+            <th>{takeCompleteEnabled ? stockCountTotals?.counted.toFixed(3) : "Incomplete"}</th>
+            <th>{takeCompleteEnabled ? ((stockCountTotals?.counted ?? 0) - (stockCountTotals?.expected ?? 0)).toFixed(3) : "—"}</th>
+          </tr></tfoot></SpreadsheetGrid></div>}
           <button className="button button-dark" onClick={() => completeTake.mutate()} disabled={!takeCompleteEnabled || completeTake.isPending}>{completeTake.isPending ? "Reconciling…" : "Complete count and reconcile stock"}</button>
         </div>}
       </section>}
@@ -2365,7 +2439,10 @@ function PurchaseRequestLineEditor({
     onChange(items.map((item, current) => current === index ? { ...item, ...patch } : item));
   };
   return <>
-    <div className="product-table-wrap"><table className="product-table">
+    <div className="product-table-wrap spreadsheet-grid-wrap purchase-request-grid-wrap"><SpreadsheetGrid
+      className="purchase-request-grid" onAddRow={() => {
+        if (items.length < 100) onChange([...items, emptyPurchaseRequestLine()]);
+      }}>
       <thead><tr><th>PRODUCT</th><th>QUANTITY</th><th>UNIT PRICE (KES)</th><th>DISCOUNT (KES)</th><th>TAX</th><th>LINE TOTAL</th><th /></tr></thead>
       <tbody>{items.map((item, index) => {
         const line = lines[index];
@@ -2394,8 +2471,9 @@ function PurchaseRequestLineEditor({
             disabled={items.length <= 1} onClick={() => onChange(items.filter((_value, current) => current !== index))}>Remove</button></td>
         </tr>;
       })}</tbody>
-    </table></div>
-    <button className="small-action" type="button" onClick={() => onChange([...items, emptyPurchaseRequestLine()])}>Add product</button>
+    </SpreadsheetGrid></div>
+    <button className="small-action" type="button" disabled={items.length >= 100}
+      onClick={() => onChange([...items, emptyPurchaseRequestLine()])}>Add Row</button>
     <div className="enterprise-summary-panel">
       <span>Subtotal <strong>{money(totals.subtotal)}</strong></span>
       <span>Discount <strong>{money(totals.discount)}</strong></span>
@@ -2679,6 +2757,7 @@ function PurchasesPage({ user, view }: {
     });
   };
   const addManualOrderRow = () => {
+    if (manualOrderLines.length >= 100) return;
     const rowIndex = manualOrderLines.length;
     setManualOrderLines([...manualOrderLines, emptyManualOrderLine()]);
     setFocusManualOrderRow(rowIndex);
@@ -2692,18 +2771,6 @@ function PurchasesPage({ user, view }: {
     setFocusManualOrderRow(0);
     setError("");
     setNotice("");
-  };
-  const handleManualOrderEnter = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key !== "Enter") return;
-    event.preventDefault();
-    const inputs = manualOrderTableRef.current?.querySelectorAll<HTMLInputElement>("[data-manual-cell]");
-    if (!inputs) return;
-    const currentIndex = Array.from(inputs).indexOf(event.currentTarget);
-    if (currentIndex >= 0 && currentIndex < inputs.length - 1) {
-      inputs[currentIndex + 1]?.focus();
-    } else {
-      addManualOrderRow();
-    }
   };
   const validateManualOrder = () => {
     const selectedLines = manualOrderLines.filter((item) => item.productId);
@@ -2976,8 +3043,8 @@ function PurchasesPage({ user, view }: {
         </select></label>
         <label>Order Notes<textarea maxLength={1000} value={manualOrderForm.notes}
           onChange={(event) => setManualOrderForm({ ...manualOrderForm, notes: event.target.value })} placeholder="Optional order notes" /></label>
-        <div className="product-table-wrap manual-order-table" ref={manualOrderTableRef}>
-          <table className="product-table">
+        <div className="product-table-wrap spreadsheet-grid-wrap manual-order-table" ref={manualOrderTableRef}>
+          <SpreadsheetGrid className="manual-order-grid" onAddRow={addManualOrderRow}>
             <thead><tr><th>No.</th><th>Product</th><th>Quantity</th><th>Unit Cost (KES)</th><th>Supplier</th><th>Total</th><th>Action</th></tr></thead>
             <tbody>{manualOrderLines.map((item, index) => {
               const quantity = Number(item.quantity);
@@ -2988,14 +3055,14 @@ function PurchasesPage({ user, view }: {
                 <td>{index + 1}</td>
                 <td><input aria-label={`Product for row ${index + 1}`} type="text" list="manual-order-product-list"
                   autoComplete="off" placeholder="Select or search product" value={item.productSearch}
-                  data-manual-cell data-row={index} data-col="product" onKeyDown={handleManualOrderEnter}
+                  data-row={index} data-col="product"
                   onChange={(event) => selectManualOrderProduct(index, event.target.value)} />
                 </td>
                 <td><input aria-label={`Quantity for row ${index + 1}`} type="number" min="0.001" step="0.001"
-                  value={item.quantity} data-manual-cell data-row={index} data-col="quantity" onKeyDown={handleManualOrderEnter}
+                  value={item.quantity} data-row={index} data-col="quantity"
                   onChange={(event) => updateManualOrderLine(index, { quantity: event.target.value })} /></td>
                 <td><input aria-label={`Unit cost for row ${index + 1}`} type="number" min="0.01" step="0.01"
-                  value={item.unitCost} data-manual-cell data-row={index} data-col="unitCost" onKeyDown={handleManualOrderEnter}
+                  value={item.unitCost} data-row={index} data-col="unitCost"
                   onChange={(event) => updateManualOrderLine(index, { unitCost: event.target.value })} /></td>
                 <td>{catalogueSuppliers.find((supplier) => String(supplier.id) === manualOrderForm.supplierId)?.name ?? "—"}</td>
                 <td>{money(rowTotal)}</td>
@@ -3012,7 +3079,7 @@ function PurchasesPage({ user, view }: {
               <th>{money(manualOrderTotal)}</th>
               <td />
             </tr></tfoot>
-          </table>
+          </SpreadsheetGrid>
         </div>
         <datalist id="manual-order-product-list">
           {catalogueProducts.map((product) => <option key={product.id} value={manualOrderProductLabel(product)} />)}
@@ -3023,7 +3090,8 @@ function PurchasesPage({ user, view }: {
           <div><span>Grand Total (KES)</span><strong>{money(manualOrderTotal)}</strong></div>
         </div>
         <div className="manual-order-actions">
-          <button className="button button-light" type="button" onClick={addManualOrderRow} disabled={saveManualOrder.isPending}>Add Item</button>
+          <button className="button button-light" type="button" onClick={addManualOrderRow}
+            disabled={saveManualOrder.isPending || manualOrderLines.length >= 100}>Add Item</button>
           <button className="button button-light" type="button" onClick={clearManualOrder} disabled={saveManualOrder.isPending}>Clear Order</button>
           <button className="button button-light" type="button" disabled={saveManualOrder.isPending || catalogue.isPending}
             onClick={() => { if (validateManualOrder()) saveManualOrder.mutate("draft"); }}>
@@ -3127,8 +3195,8 @@ function PurchasesPage({ user, view }: {
             <label>Batch / lot code<input value={receiveBatch.batchCode} onChange={(event) => setReceiveBatch({ ...receiveBatch, batchCode: event.target.value })} placeholder="Optional" /></label>
             <label>Expiry date<input type="date" value={receiveBatch.expiryDate} onChange={(event) => setReceiveBatch({ ...receiveBatch, expiryDate: event.target.value })} /></label>
           </div>
-          <div className="product-table-wrap purchase-receiving-grid-wrap">
-            <table className="product-table purchase-receiving-grid">
+          <div className="product-table-wrap spreadsheet-grid-wrap purchase-receiving-grid-wrap">
+            <SpreadsheetGrid className="purchase-receiving-grid">
               <thead><tr><th>No.</th><th>Product</th><th>Ordered Qty</th><th>Previously Received</th><th>Outstanding Qty</th><th>Received Now</th></tr></thead>
               <tbody>{selectedOrder.items.map((item, index) => {
                 const outstanding = Number(item.quantityOrdered) - Number(item.quantityReceived);
@@ -3147,7 +3215,7 @@ function PurchasesPage({ user, view }: {
                 <th>{receivingTotals ? (receivingTotals.remaining + receivingTotals.receivingNow).toFixed(3) : "0.000"}</th>
                 <th>{receivingTotals?.receivingNow.toFixed(3) ?? "0.000"}</th>
               </tr></tfoot>
-            </table>
+            </SpreadsheetGrid>
           </div>
           <div className="purchase-receiving-summary">
             <div><span>Products in order</span><strong>{selectedOrder.items.length}</strong></div>
@@ -3341,17 +3409,23 @@ function StaffPage({ user }: { user: User }) {
         <label className="staff-checkbox"><input type="checkbox" checked={form.isActive} onChange={(event) => setForm({ ...form, isActive: event.target.checked })} /> Account active</label>
         <div className="user-permission-editor">
           <div className="panel-heading"><div><div className="eyebrow">MODULE ACCESS</div><h3>Permissions for this user</h3></div><small>Inherit role, allow, or deny access.</small></div>
-          {modulesLoading ? <LoadingRows /> : <div className="permission-matrix">
-            {(modules.data ?? []).map((module) => {
-              const selected = moduleSelections[module.id] ?? null;
-              const fallback = roleDefaults.find((permission) => permission.moduleId === module.id)?.allowed ?? false;
-              return <label key={module.id}><span>{module.name}<small>{module.route}</small></span><select value={selected === null ? "" : selected ? "allow" : "deny"} onChange={(event) => setModuleSelections({
-                ...moduleSelections,
-                [module.id]: event.target.value === "" ? null : event.target.value === "allow",
-              })}>
-                <option value="">Role default ({fallback ? "allow" : "deny"})</option><option value="allow">Allow</option><option value="deny">Deny</option>
-              </select></label>;
-            })}
+          {modulesLoading ? <LoadingRows /> : <div className="product-table-wrap spreadsheet-grid-wrap permission-grid-wrap">
+            <SpreadsheetGrid className="permission-grid">
+              <thead><tr><th>Module</th><th>Route</th><th>User Access</th></tr></thead>
+              <tbody>{(modules.data ?? []).map((module) => {
+                const selected = moduleSelections[module.id] ?? null;
+                const fallback = roleDefaults.find((permission) => permission.moduleId === module.id)?.allowed ?? false;
+                return <tr key={module.id}>
+                  <td>{module.name}</td><td>{module.route}</td>
+                  <td><select aria-label={`${module.name} access`} value={selected === null ? "" : selected ? "allow" : "deny"} onChange={(event) => setModuleSelections({
+                    ...moduleSelections,
+                    [module.id]: event.target.value === "" ? null : event.target.value === "allow",
+                  })}>
+                    <option value="">Role default ({fallback ? "allow" : "deny"})</option><option value="allow">Allow</option><option value="deny">Deny</option>
+                  </select></td>
+                </tr>;
+              })}</tbody>
+            </SpreadsheetGrid>
           </div>}
         </div>
         <button className="button button-dark" disabled={save.isPending || modulesLoading || branches.isPending}>
@@ -3397,11 +3471,17 @@ function StaffPage({ user }: { user: User }) {
         <select value={roleName} onChange={(event) => { setRoleName(event.target.value); setRoleDraft({}); }} aria-label="Select role">{roles.data?.map((role) => <option key={role.name} value={role.name}>{role.name.replaceAll("_", " ")}</option>)}</select>
       </div>
       <p className="role-management-note">User-specific allow or deny settings override these defaults. Transaction History access is granted per user, not by role. Administrator access cannot be reduced here.</p>
-      {roles.isPending ? <LoadingRows /> : <div className="permission-matrix role-matrix">
-        {rolePermissions.map((permission) => <label key={permission.moduleId}>
-          <span>{permission.name}<small>{permission.route}</small></span>
-          <input type="checkbox" checked={roleDraft[permission.moduleId] ?? permission.allowed} disabled={roleName === "admin" || permission.moduleId === "sales" || permission.moduleId.startsWith("transaction_")} onChange={(event) => setRoleDraft({ ...roleDraft, [permission.moduleId]: event.target.checked })} />
-        </label>)}
+      {roles.isPending ? <LoadingRows /> : <div className="product-table-wrap spreadsheet-grid-wrap permission-grid-wrap">
+        <SpreadsheetGrid className="permission-grid">
+          <thead><tr><th>Module</th><th>Route</th><th>Allowed</th></tr></thead>
+          <tbody>{rolePermissions.map((permission) => <tr key={permission.moduleId}>
+            <td>{permission.name}</td><td>{permission.route}</td><td>
+              <input aria-label={`${permission.name} allowed`} type="checkbox" checked={roleDraft[permission.moduleId] ?? permission.allowed}
+                disabled={roleName === "admin" || permission.moduleId === "sales" || permission.moduleId.startsWith("transaction_")}
+                onChange={(event) => setRoleDraft({ ...roleDraft, [permission.moduleId]: event.target.checked })} />
+            </td>
+          </tr>)}</tbody>
+        </SpreadsheetGrid>
       </div>}
       <button className="button button-dark" disabled={saveRole.isPending || roleName === "admin" || roles.isPending} onClick={() => saveRole.mutate()}>
         {roleName === "admin" ? "Administrator defaults are locked" : saveRole.isPending ? "Saving…" : "Save role permissions"}
@@ -3670,8 +3750,10 @@ function ShiftsPage({ user, view }: { user: User; view: ShiftView }) {
       {active.isPending ? <LoadingRows /> : !active.data ? <EmptyState title="No active shift" detail="Open a cashier shift before recording cash in or cash out." />
         : canOperate && <>
           <p className="operation-note">Active shift for {user.name}. Enter multiple movements and save them together.</p>
-          <div className="product-table-wrap shift-grid-wrap shift-movement-entry-wrap">
-            <table className="product-table shift-grid"><thead><tr><th>ROW</th><th>MOVEMENT TYPE</th><th>AMOUNT (KES)</th><th>REASON</th><th>REFERENCE</th><th>RECORDED BY</th><th>DATE AND TIME</th><th>ACTION</th></tr></thead>
+          <div className="product-table-wrap spreadsheet-grid-wrap shift-grid-wrap shift-movement-entry-wrap">
+            <SpreadsheetGrid className="shift-grid shift-movement-entry-grid" onAddRow={() => {
+              if (movementRows.length < 100) setMovementRows((current) => [...current, emptyShiftMovement()]);
+            }}><thead><tr><th>ROW</th><th>MOVEMENT TYPE</th><th>AMOUNT (KES)</th><th>REASON</th><th>REFERENCE</th><th>RECORDED BY</th><th>DATE AND TIME</th><th>ACTION</th></tr></thead>
               <tbody>{movementRows.map((row, index) => <tr key={`movement-${index}`}>
                 <td>{index + 1}</td>
                 <td><select aria-label={`Movement type row ${index + 1}`} value={row.type}
@@ -3694,11 +3776,11 @@ function ShiftsPage({ user, view }: { user: User; view: ShiftView }) {
               </tr>)}</tbody>
               <tfoot><tr className="shift-grid-total"><th colSpan={2}>Cash In Total</th><th>{money(pendingMovementTotals.cashIn)}</th>
                 <th>Cash Out Total</th><th>{money(pendingMovementTotals.cashOut)}</th><th colSpan={3}>Unsaved movement totals</th></tr></tfoot>
-            </table>
+            </SpreadsheetGrid>
           </div>
           <div className="shift-grid-actions">
             <button className="button button-light" type="button" onClick={() => setMovementRows((current) => [...current, emptyShiftMovement()])}
-              disabled={saveMovements.isPending}>Add Row</button>
+              disabled={saveMovements.isPending || movementRows.length >= 100}>Add Row</button>
             <button className="button button-dark" type="button" onClick={submitMovementRows} disabled={saveMovements.isPending}>
               {saveMovements.isPending ? "Saving movements…" : "Save Movements"}
             </button>
@@ -4025,6 +4107,31 @@ function SalesPage({ user }: { user: User }) {
     setError("");
     cancel.mutate({ id, reason: cancelReason.trim() });
   };
+  const estimateRefundCents = (item: SaleReceipt["items"][number], requested: number) => {
+    const soldQuantity = Number(item.quantity);
+    const refundedAmountCents = Math.round(Number(item.refundedAmount ?? 0) * 100);
+    const lineTotalCents = Math.round(Number(item.lineTotal) * 100);
+    const remainingQuantity = Number((soldQuantity - Number(item.refunded ?? 0)).toFixed(3));
+    return requested >= remainingQuantity - 1e-8
+      ? lineTotalCents - refundedAmountCents
+      : Math.floor(lineTotalCents * requested / soldQuantity + 1e-8);
+  };
+  const refundTotals = refundDetail.data?.items.reduce((totals, item) => {
+    const rawQuantity = quantities[item.id]?.trim() ?? "";
+    if (!rawQuantity) return totals;
+    const requested = Number(rawQuantity);
+    const soldQuantity = Number(item.quantity);
+    const remainingQuantity = Number((soldQuantity - Number(item.refunded ?? 0)).toFixed(3));
+    if (!Number.isFinite(requested) || requested < 0 || requested > remainingQuantity) {
+      return { ...totals, valid: false };
+    }
+    if (requested === 0) return totals;
+    return {
+      quantity: totals.quantity + requested,
+      refundCents: totals.refundCents + estimateRefundCents(item, requested),
+      valid: totals.valid,
+    };
+  }, { quantity: 0, refundCents: 0, valid: true });
   return <section className="page-content operations-page"><PageHeader eyebrow="TRANSACTION HISTORY" title="Transaction History" detail="Search receipts, inspect items and payments, and review authorized returns." />
     {error && <ErrorBanner message={error} onRetry={() => setError("")} />}
     {sales.isError && <ErrorBanner message={getErrorMessage(sales.error)} onRetry={() => void sales.refetch()} />}
@@ -4055,14 +4162,41 @@ function SalesPage({ user }: { user: User }) {
     </section>}
     {refundSelected !== null && <section className="panel operation-form-panel"><div className="panel-heading"><div><div className="eyebrow">RETURN ITEMS</div><h2>Receipt {refundDetail.data?.sale.receiptNumber ?? "…"}</h2></div><button className="small-action reject-action" onClick={() => { setRefundSelected(null); setQuantities({}); }}>Cancel</button></div>
       {refundDetail.isError && <ErrorBanner message={getErrorMessage(refundDetail.error)} onRetry={() => void refundDetail.refetch()} />}
-      {refundDetail.isPending ? <LoadingRows /> : refundDetail.data && <form className="return-form" onSubmit={(event) => { event.preventDefault(); setError(""); refund.mutate(); }}>
+      {refundDetail.isPending ? <LoadingRows /> : refundDetail.data && <form className="return-form" onSubmit={(event) => {
+        event.preventDefault();
+        if (!refundTotals?.valid || !refundTotals.quantity) {
+          setError("Enter valid return quantities within the remaining amount for each item.");
+          return;
+        }
+        setError("");
+        refund.mutate();
+      }}>
         <p>Enter the quantity to return for each item. Refund is paid in cash and stock is restored after approval.</p>
-        {refundDetail.data.items.map((item) => {
-          const remaining = Number(item.quantity) - Number(item.refunded ?? 0);
-          return <label className="return-item" key={item.id}><span><strong>{item.name}</strong><small>{remaining.toFixed(3)} remaining · line {money(item.lineTotal)}</small></span><input aria-label={`Quantity to return for ${item.name}`} type="number" step="0.001" min="0" max={remaining} value={quantities[item.id] ?? ""} onChange={(event) => setQuantities({ ...quantities, [item.id]: event.target.value })} /></label>;
-        })}
+        <div className="product-table-wrap spreadsheet-grid-wrap refund-entry-grid-wrap">
+          <SpreadsheetGrid className="refund-entry-grid">
+            <thead><tr><th>No.</th><th>Product</th><th>Remaining Qty</th><th>Original Line Total</th><th>Return Qty</th><th>Estimated Refund</th></tr></thead>
+            <tbody>{refundDetail.data.items.map((item, index) => {
+              const remaining = Number((Number(item.quantity) - Number(item.refunded ?? 0)).toFixed(3));
+              const requested = Number(quantities[item.id] ?? 0);
+              const validQuantity = Number.isFinite(requested) && requested >= 0 && requested <= remaining;
+              return <tr key={item.id}>
+                <td>{index + 1}</td><td>{item.name} · {item.sku}</td><td>{remaining.toFixed(3)}</td>
+                <td>{money(item.lineTotal)}</td>
+                <td><input aria-label={`Quantity to return for ${item.name}`} type="number" step="0.001" min="0" max={remaining}
+                  value={quantities[item.id] ?? ""} onChange={(event) => setQuantities({ ...quantities, [item.id]: event.target.value })} /></td>
+                <td>{validQuantity && requested > 0
+                  ? money(estimateRefundCents(item, requested) / 100)
+                  : validQuantity ? money(0) : "—"}</td>
+              </tr>;
+            })}</tbody>
+            <tfoot><tr><th colSpan={4}>Total return quantity</th>
+              <th>{refundTotals?.quantity.toLocaleString("en-KE", { maximumFractionDigits: 3 }) ?? "0"}</th>
+              <th>{money((refundTotals?.refundCents ?? 0) / 100)}</th>
+            </tr></tfoot>
+          </SpreadsheetGrid>
+        </div>
         <label className="return-reason">Reason<input required minLength={3} value={reason} onChange={(event) => setReason(event.target.value)} placeholder="Reason for refund" /></label>
-        <button className="button button-dark" disabled={refund.isPending || !Object.values(quantities).some((value) => Number(value) > 0)}>{refund.isPending ? "Processing refund…" : "Confirm cash refund"}</button>
+        <button className="button button-dark" disabled={refund.isPending || !refundTotals?.valid || !refundTotals.quantity}>{refund.isPending ? "Processing refund…" : "Confirm cash refund"}</button>
       </form>}
     </section>}
     {canVerifyBankTransfer && <section className="panel operation-table-panel"><div className="panel-heading"><div><div className="eyebrow">BANK SETTLEMENT REVIEW</div><h2>Pending transfer verification</h2></div></div>
@@ -5900,7 +6034,7 @@ function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id: numbe
         <div className="pos-catalog">
           {productsQuery.isError && <ErrorBanner message={getErrorMessage(productsQuery.error)} onRetry={() => void productsQuery.refetch()} />}
           <div className="pos-sale-table-wrap" ref={saleTableRef}>
-            <table className="pos-sale-table">
+            <SpreadsheetGrid tableClassName="pos-sale-table" className="pos-entry-grid">
               <thead><tr><th>No.</th><th>Product code</th><th>Product name</th><th>Qty</th><th>Unit price</th><th>Total</th><th>Action</th></tr></thead>
               <tbody>
                 {cart.map(({ lineId, product, quantity }, index) => <tr className="pos-product-row" key={lineId}>
@@ -5958,7 +6092,7 @@ function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id: numbe
                   </td>
                 </tr>
               </tbody>
-            </table>
+            </SpreadsheetGrid>
           </div>
           <div className="pos-actions">
             <button disabled={mpesaPaymentUnresolved} onClick={() => { setCart([]); setSaleDiscount("0.00"); setAmountPaid(""); setCheckoutError(""); }}><Trash2 size={17} /> Clear <small>(F5)</small></button>

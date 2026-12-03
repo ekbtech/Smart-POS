@@ -321,7 +321,7 @@ Expense payment method is descriptive bookkeeping only; this endpoint does not i
 ## Sales and refunds
 
 - `GET /sales?q=...&cashier=...&from=YYYY-MM-DD&to=YYYY-MM-DD&paymentMethod=...&status=...&branchId=...` — up to 500 recent transactions, with filters for receipt/ID/customer, cashier, date range, payment method, status, and (administrators only) branch. Cashiers are always restricted to their own cashier ID and branch unless an administrator grants `transaction_all`.
-- `GET /sales/:id` — transaction details, receipt data, items, totals, cashier, payment, and tender details; requires `transaction_details` and own/all transaction scope.
+- `GET /sales/:id` — transaction details, receipt data, items, totals, cashier, payment, and tender details; line items include cumulative refunded quantity and amount for accurate return estimates; requires `transaction_details` and own/all transaction scope.
 - `GET /sales/:id/receipt` — receipt reprint lookup; requires `sales` or `receipts`, `transaction_reprint`, and own/all transaction scope.
 - `GET /sales/export` — CSV export using the same filters; requires `transaction_export`.
 - `GET /pos/sales/:id/receipt` — POS receipt lookup restricted to the authenticated POS user and branch.

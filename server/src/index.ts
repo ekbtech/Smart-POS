@@ -1729,10 +1729,11 @@ async function loadSaleReceipt(id: number, branchId?: number, cashierId?: number
   const [items, payments] = await Promise.all([
     query<Array<{
       id: number; product_id: number; sku_snapshot: string; name_snapshot: string; quantity: string;
-      unit_price: string; tax_rate: string; line_total: string; refunded: string;
+      unit_price: string; tax_rate: string; line_total: string; refunded: string; refunded_amount: string;
     } & import("mysql2").RowDataPacket>>(
       `SELECT si.id, si.product_id, si.sku_snapshot, si.name_snapshot, si.quantity, si.unit_price, si.tax_rate, si.line_total,
-              COALESCE((SELECT SUM(ri.quantity) FROM refund_items ri WHERE ri.sale_item_id = si.id), 0) AS refunded
+              COALESCE((SELECT SUM(ri.quantity) FROM refund_items ri WHERE ri.sale_item_id = si.id), 0) AS refunded,
+              COALESCE((SELECT SUM(ri.amount) FROM refund_items ri WHERE ri.sale_item_id = si.id), 0) AS refunded_amount
        FROM sale_items si WHERE si.sale_id = ? ORDER BY si.id`,
       [id],
     ),
@@ -1759,7 +1760,7 @@ async function loadSaleReceipt(id: number, branchId?: number, cashierId?: number
     },
     items: items.map((item) => ({
       id: item.id, productId: item.product_id, sku: item.sku_snapshot, name: item.name_snapshot,
-      quantity: item.quantity, refunded: item.refunded, unitPrice: item.unit_price,
+      quantity: item.quantity, refunded: item.refunded, refundedAmount: item.refunded_amount, unitPrice: item.unit_price,
       taxRate: item.tax_rate, lineTotal: item.line_total,
     })),
     payments: payments.map((payment) => ({

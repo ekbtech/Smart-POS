@@ -24,6 +24,7 @@ export type SaleReceipt = {
     name: string;
     quantity: string;
     refunded?: string;
+    refundedAmount?: string;
     unitPrice: string;
     taxRate?: string;
     lineTotal: string;
