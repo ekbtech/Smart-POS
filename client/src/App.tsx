@@ -2568,8 +2568,10 @@ function PurchasesPage({ user, view }: {
       setError("");
       setNotice(`Goods receipt ${response.data.reference} saved. Inventory has been updated.`);
       setSelectedOrderId(null);
+      setReceivingOrderId(null);
       setReceiptKey("");
       setReceiveQuantities({});
+      setReceiveBatch({ batchCode: "", expiryDate: "" });
       refreshStock();
     },
     onError: (reason) => setError(getErrorMessage(reason)),
@@ -2707,24 +2709,31 @@ function PurchasesPage({ user, view }: {
   const submitReceipt = () => {
     const detail = orderDetail.data;
     if (!detail) return;
-    const items = detail.items.map((item) => ({
-      purchaseOrderItemId: item.id,
-      quantity: receiveQuantities[item.id] ?? "",
-      batchCode: receiveBatch.batchCode || undefined,
-      expiryDate: receiveBatch.expiryDate || undefined,
-    })).filter((item) => Number(item.quantity) > 0);
+    const items: Array<{
+      purchaseOrderItemId: number; quantity: string; batchCode?: string; expiryDate?: string;
+    }> = [];
+    for (const item of detail.items) {
+      const rawQuantity = receiveQuantities[item.id]?.trim() ?? "";
+      const quantity = rawQuantity === "" ? 0 : Number(rawQuantity);
+      const outstanding = Number(item.quantityOrdered) - Number(item.quantityReceived);
+      if (!Number.isFinite(quantity) || quantity < 0 || quantity > outstanding) {
+        setError("Enter a valid non-negative quantity no greater than the outstanding quantity for each product.");
+        return;
+      }
+      if (quantity > 0) {
+        items.push({
+          purchaseOrderItemId: item.id,
+          quantity: rawQuantity,
+          batchCode: receiveBatch.batchCode || undefined,
+          expiryDate: receiveBatch.expiryDate || undefined,
+        });
+      }
+    }
     if (!items.length) {
       setError("Enter at least one quantity received.");
       return;
     }
-    const exceedsOutstanding = items.some((item) => {
-      const orderItem = detail.items.find((candidate) => candidate.id === item.purchaseOrderItemId)!;
-      return Number(item.quantity) > Number(orderItem.quantityOrdered) - Number(orderItem.quantityReceived);
-    });
-    if (exceedsOutstanding) {
-      setError("A received quantity cannot exceed the outstanding approved quantity.");
-      return;
-    }
+    setError("");
     receive.mutate({
       id: detail.order.id,
       idempotencyKey: receiptKey || createUuid(),
@@ -2738,6 +2747,32 @@ function PurchasesPage({ user, view }: {
   const catalogueProducts = catalogue.data?.products ?? [];
   const selectedRequest = requestDetail.data;
   const selectedOrder = orderDetail.data;
+  const receivingTotals = selectedOrder?.items.reduce((totals, item) => {
+    const ordered = Number(item.quantityOrdered);
+    const previouslyReceived = Number(item.quantityReceived);
+    const rawQuantity = receiveQuantities[item.id]?.trim() ?? "";
+    const entered = rawQuantity === "" ? 0 : Number(rawQuantity);
+    const receivingNow = Number.isFinite(entered) && entered > 0 ? entered : 0;
+    return {
+      ordered: totals.ordered + ordered,
+      previouslyReceived: totals.previouslyReceived + previouslyReceived,
+      receivingNow: totals.receivingNow + receivingNow,
+      remaining: totals.remaining + Math.max(0, ordered - previouslyReceived - receivingNow),
+    };
+  }, { ordered: 0, previouslyReceived: 0, receivingNow: 0, remaining: 0 });
+  const closeReceivingModal = () => {
+    setReceivingOrderId(null);
+    setReceiptKey("");
+    setError("");
+  };
+  const openReceivingModal = () => {
+    if (!selectedOrder) return;
+    setReceiveQuantities(Object.fromEntries(selectedOrder.items.map((item) => [item.id, ""])));
+    setReceiveBatch({ batchCode: "", expiryDate: "" });
+    setReceiptKey(createUuid());
+    setError("");
+    setReceivingOrderId(selectedOrder.order.id);
+  };
   const selectedRequestSummary = requestRows.find((request) => request.id === selectedRequestId);
   const canEditRequest = (request: PurchaseRequestSummary) => request.requestType === "manual_order" && request.status === "draft"
     ? request.requestedBy === user.id && user.roles.some((role) => ["admin", "cashier", "manager", "procurement_officer"].includes(role))
@@ -2973,7 +3008,7 @@ function PurchasesPage({ user, view }: {
     {view === "orders" && <>
       <section className="panel operation-table-panel">
         <div className="panel-heading"><div><div className="eyebrow">ORDER HISTORY</div><h2>Purchase orders</h2></div></div>
-        {orders.isPending ? <LoadingRows /> : <div className="product-table-wrap"><table className="product-table">
+        {orders.isPending ? <LoadingRows /> : <div className="product-table-wrap purchase-orders-table-wrap"><table className="product-table">
           <thead><tr><th>ORDER</th><th>SUPPLIER</th><th>CASHIER</th><th>PRODUCTS</th><th>TOTAL QUANTITY</th><th>TOTAL AMOUNT</th><th>ORDER DATE</th><th>APPROVAL STATUS</th><th>RECEIVING STATUS</th><th>ACTION</th></tr></thead>
           <tbody>{orders.data?.map((order) => {
             const approvalStatus = order.status === "pending_approval" ? "Pending Approval"
@@ -2982,7 +3017,7 @@ function PurchasesPage({ user, view }: {
                   : ["approved", "ordered", "partially_received", "fully_received", "received"].includes(order.status) ? "Approved" : order.status;
             const receivingStatus = ["fully_received", "received"].includes(order.status) ? "Fully Received"
               : order.status === "partially_received" ? "Partially Received"
-                : ["approved", "ordered"].includes(order.status) ? "Awaiting Receipt" : "—";
+                : ["approved", "ordered"].includes(order.status) ? "Approved – Awaiting Receipt" : "—";
             return <tr key={order.id}>
               <td className="sku-cell">{order.orderNumber}</td><td>{order.supplier ?? "—"}</td><td>{order.createdBy}</td>
               <td>{order.itemCount}</td><td>{Number(order.orderedQuantity).toFixed(3)}</td><td>{money(order.totalAmount)}</td>
@@ -2999,8 +3034,7 @@ function PurchasesPage({ user, view }: {
                 {canReceive && ["approved", "ordered", "partially_received"].includes(order.status) && <button className="small-action" type="button"
                   onClick={() => {
                     setSelectedOrderId(order.id);
-                    setReceivingOrderId(order.id);
-                    setReceiptKey(createUuid());
+                    setReceivingOrderId(null);
                     setError("");
                   }} disabled={receive.isPending}>Receive goods</button>}
               </td>
@@ -3010,43 +3044,32 @@ function PurchasesPage({ user, view }: {
       </section>
 
       {selectedOrderId !== null && <section className="panel operation-form-panel">
-        <div className="panel-heading"><div><div className="eyebrow">{receivingOrderId === selectedOrderId ? "GOODS RECEIVING" : "ORDER DETAILS"}</div>
+        <div className="panel-heading"><div><div className="eyebrow">ORDER DETAILS</div>
           <h2>{selectedOrder?.order.orderNumber ?? "Purchase order"}</h2></div>
           <button className="small-action" type="button" onClick={() => {
             setSelectedOrderId(null);
-            setReceivingOrderId(null);
-            setReceiptKey("");
+            closeReceivingModal();
           }}>Close</button></div>
         {orderDetail.isPending ? <LoadingRows /> : orderDetail.isError ? <ErrorBanner message={getErrorMessage(orderDetail.error)} onRetry={() => void orderDetail.refetch()} /> : selectedOrder && <>
           <p>Supplier: {selectedOrder.order.supplier ?? "—"} · Created by: {selectedOrder.order.createdBy} ·
             Order date: {new Date(selectedOrder.order.createdAt).toLocaleString("en-KE")} · Total: {money(selectedOrder.order.totalAmount)}</p>
           {selectedOrder.order.notes && <p>{selectedOrder.order.notes}</p>}
-          {receivingOrderId === selectedOrderId && <>
-            <p>Received by: {user.name} · Receiving date: {new Date().toLocaleString("en-KE")}</p>
-            <div className="receive-batch-fields">
-              <label>Batch / lot code<input value={receiveBatch.batchCode} onChange={(event) => setReceiveBatch({ ...receiveBatch, batchCode: event.target.value })} placeholder="Optional" /></label>
-              <label>Expiry date<input type="date" value={receiveBatch.expiryDate} onChange={(event) => setReceiveBatch({ ...receiveBatch, expiryDate: event.target.value })} /></label>
-            </div>
-          </>}
-          <div className="product-table-wrap"><table className="product-table">
-            <thead><tr><th>PRODUCT</th><th>ORDERED</th><th>RECEIVED</th><th>OUTSTANDING</th><th>UNIT COST</th>
-              {receivingOrderId === selectedOrderId && <><th>ACTUAL RECEIVED</th><th>RECEIVED VALUE</th></>}</tr></thead>
+          <div className="product-table-wrap purchase-orders-table-wrap"><table className="product-table">
+            <thead><tr><th>PRODUCT</th><th>ORDERED</th><th>RECEIVED</th><th>OUTSTANDING</th><th>UNIT COST</th><th>ORDERED VALUE</th></tr></thead>
             <tbody>{selectedOrder.items.map((item) => {
               const outstanding = Number(item.quantityOrdered) - Number(item.quantityReceived);
-              const quantity = Number(receiveQuantities[item.id] ?? 0);
               return <tr key={item.id}><td>{item.name} · {item.sku}</td><td>{Number(item.quantityOrdered).toFixed(3)}</td>
                 <td>{Number(item.quantityReceived).toFixed(3)}</td><td>{outstanding.toFixed(3)}</td><td>{money(item.unitCost)}</td>
-                {receivingOrderId === selectedOrderId && <>
-                  <td><input aria-label={`Quantity received for ${item.name}`} type="number" min="0" max={outstanding} step="0.001"
-                    value={receiveQuantities[item.id] ?? ""} onChange={(event) => setReceiveQuantities({ ...receiveQuantities, [item.id]: event.target.value })} /></td>
-                  <td>{money(roundPurchaseMoney(quantity * Number(item.unitCost)))}</td>
-                </>}
+                <td>{money(roundPurchaseMoney(Number(item.quantityOrdered) * Number(item.unitCost)))}</td>
               </tr>;
             })}</tbody>
+            <tfoot><tr className="purchase-orders-grand-total">
+              <th colSpan={5}>Grand Total</th><th>{money(selectedOrder.order.totalAmount)}</th>
+            </tr></tfoot>
           </table></div>
           {!!selectedOrder.receipts.length && <div className="purchase-receipt-history">
             <h3>Receiving history</h3>
-            <div className="product-table-wrap"><table className="product-table">
+            <div className="product-table-wrap purchase-orders-table-wrap"><table className="product-table">
               <thead><tr><th>RECEIPT</th><th>RECEIVED DATE</th><th>RECEIVED BY</th><th>PRODUCT QUANTITIES</th></tr></thead>
               <tbody>{selectedOrder.receipts.map((receipt) => <tr key={receipt.id}>
                 <td>{receipt.reference ?? `Receipt ${receipt.id}`}</td>
@@ -3056,12 +3079,61 @@ function PurchasesPage({ user, view }: {
               </tr>)}</tbody>
             </table></div>
           </div>}
-          {receivingOrderId === selectedOrderId && <button className="button button-dark" type="button"
-            disabled={receive.isPending} onClick={submitReceipt}>
-            {receive.isPending ? "Saving receipt…" : "Confirm goods received"}
-          </button>}
+          {canReceive && ["approved", "ordered", "partially_received"].includes(selectedOrder.order.status) && <button className="button button-dark"
+            type="button" onClick={openReceivingModal}>Confirm Goods Received</button>}
         </>}
       </section>}
+
+      {selectedOrderId !== null && receivingOrderId === selectedOrderId && selectedOrder && <div className="purchase-receiving-backdrop" role="presentation"
+        onMouseDown={(event) => { if (event.target === event.currentTarget && !receive.isPending) closeReceivingModal(); }}>
+        <section className="purchase-receiving-dialog" role="dialog" aria-modal="true" aria-labelledby="purchase-receiving-title">
+          <div className="purchase-receiving-heading">
+            <div><div className="eyebrow">GOODS RECEIVING</div><h2 id="purchase-receiving-title">{selectedOrder.order.orderNumber}</h2></div>
+            <span className="pending-pill">Received by {user.name}</span>
+          </div>
+          <p className="purchase-receiving-meta">Supplier: {selectedOrder.order.supplier ?? "—"} · Receiving date: {new Date().toLocaleString("en-KE")}</p>
+          <div className="receive-batch-fields">
+            <label>Batch / lot code<input value={receiveBatch.batchCode} onChange={(event) => setReceiveBatch({ ...receiveBatch, batchCode: event.target.value })} placeholder="Optional" /></label>
+            <label>Expiry date<input type="date" value={receiveBatch.expiryDate} onChange={(event) => setReceiveBatch({ ...receiveBatch, expiryDate: event.target.value })} /></label>
+          </div>
+          <div className="product-table-wrap purchase-receiving-grid-wrap">
+            <table className="product-table purchase-receiving-grid">
+              <thead><tr><th>No.</th><th>Product</th><th>Ordered Qty</th><th>Previously Received</th><th>Outstanding Qty</th><th>Received Now</th></tr></thead>
+              <tbody>{selectedOrder.items.map((item, index) => {
+                const outstanding = Number(item.quantityOrdered) - Number(item.quantityReceived);
+                return <tr key={item.id}>
+                  <td>{index + 1}</td><td>{item.name} · {item.sku}</td>
+                  <td>{Number(item.quantityOrdered).toFixed(3)}</td><td>{Number(item.quantityReceived).toFixed(3)}</td>
+                  <td>{outstanding.toFixed(3)}</td>
+                  <td><input aria-label={`Quantity received for ${item.name}`} type="number" min="0" max={outstanding} step="0.001"
+                    value={receiveQuantities[item.id] ?? ""} disabled={receive.isPending}
+                    onChange={(event) => setReceiveQuantities((current) => ({ ...current, [item.id]: event.target.value }))} /></td>
+                </tr>;
+              })}</tbody>
+              <tfoot><tr className="purchase-orders-grand-total"><th colSpan={2}>Total Quantity</th>
+                <th>{receivingTotals?.ordered.toFixed(3) ?? "0.000"}</th>
+                <th>{receivingTotals?.previouslyReceived.toFixed(3) ?? "0.000"}</th>
+                <th>{receivingTotals ? (receivingTotals.remaining + receivingTotals.receivingNow).toFixed(3) : "0.000"}</th>
+                <th>{receivingTotals?.receivingNow.toFixed(3) ?? "0.000"}</th>
+              </tr></tfoot>
+            </table>
+          </div>
+          <div className="purchase-receiving-summary">
+            <div><span>Products in order</span><strong>{selectedOrder.items.length}</strong></div>
+            <div><span>Ordered</span><strong>{receivingTotals?.ordered.toFixed(3) ?? "0.000"}</strong></div>
+            <div><span>Previously received</span><strong>{receivingTotals?.previouslyReceived.toFixed(3) ?? "0.000"}</strong></div>
+            <div><span>Receiving now</span><strong>{receivingTotals?.receivingNow.toFixed(3) ?? "0.000"}</strong></div>
+            <div><span>Outstanding after receipt</span><strong>{receivingTotals?.remaining.toFixed(3) ?? "0.000"}</strong></div>
+          </div>
+          {error && <p className="purchase-receiving-error" role="alert">{error}</p>}
+          <div className="purchase-receiving-actions">
+            <button className="button button-light" type="button" disabled={receive.isPending} onClick={closeReceivingModal}>Cancel</button>
+            <button className="button button-dark" type="button" disabled={receive.isPending} onClick={submitReceipt}>
+              {receive.isPending ? "Saving receipt…" : "Confirm Goods Received"}
+            </button>
+          </div>
+        </section>
+      </div>}
     </>}
   </section>;
 }
