@@ -32,6 +32,7 @@ export const priceHistorySchema = z.object({
 }).strict();
 export const offlineSyncSchema = z.object({
   offlineId: z.string().trim().min(16).max(100),
+  customerId: z.number().int().positive().nullable().optional(),
   items: z.array(z.object({
     productId: z.number().int().positive(),
     quantity: z.string().regex(/^\d{1,9}(\.\d{1,3})?$/),
@@ -121,31 +122,97 @@ export async function createBranch(input: z.infer<typeof branchSchema>, user: Au
 
 export async function updateBranch(id: number, input: z.infer<typeof updateBranchSchema>, user: AuthUser) {
   requireAdmin(user);
+  try {
+    return await withTransaction(async (connection) => {
+      const [rows] = await connection.execute<Array<RowDataPacket & { id: number; code: string }>>(
+        "SELECT id, code FROM branches WHERE id=? FOR UPDATE",
+        [id],
+      );
+      if (!rows[0]) throw new HttpError(404, "Branch not found.");
+      if (rows[0].code.toUpperCase() === "MAIN" && input.code && input.code.toUpperCase() !== "MAIN") {
+        throw new HttpError(409, "The main branch code cannot be changed.");
+      }
+      const columns: Record<string, string> = {
+        name: "name", code: "code", address: "address", phone: "phone", email: "email",
+        timezone: "timezone", isActive: "is_active", allowNegativeStock: "allow_negative_stock",
+      };
+      const sets: string[] = [];
+      const values: Array<string | boolean | null> = [];
+      for (const [key, column] of Object.entries(columns)) {
+        const value = input[key as keyof typeof input];
+        if (value !== undefined) {
+          sets.push(`${column}=?`);
+          values.push(value as string | boolean | null);
+        }
+      }
+      if (sets.length) await connection.execute(`UPDATE branches SET ${sets.join(",")} WHERE id=?`, [...values, id]);
+      await connection.execute(
+        "INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details) VALUES (?, 'branch.updated', 'branch', ?, ?)",
+        [user.id, String(id), JSON.stringify(input)],
+      );
+    }).then(() => ({ id, updated: true }));
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ER_DUP_ENTRY") {
+      throw new HttpError(409, "That branch code or email is already in use.");
+    }
+    throw error;
+  }
+}
+
+export async function deleteBranch(id: number, user: AuthUser) {
+  requireAdmin(user);
   return withTransaction(async (connection) => {
-    const [rows] = await connection.execute<Array<RowDataPacket & { id: number }>>(
-      "SELECT id FROM branches WHERE id=? FOR UPDATE",
+    const [rows] = await connection.execute<Array<RowDataPacket & { id: number; name: string; code: string }>>(
+      "SELECT id, name, code FROM branches WHERE id=? FOR UPDATE",
       [id],
     );
-    if (!rows[0]) throw new HttpError(404, "Branch not found.");
-    const columns: Record<string, string> = {
-      name: "name", code: "code", address: "address", phone: "phone", email: "email",
-      timezone: "timezone", isActive: "is_active", allowNegativeStock: "allow_negative_stock",
-    };
-    const sets: string[] = [];
-    const values: Array<string | boolean | null> = [];
-    for (const [key, column] of Object.entries(columns)) {
-      const value = input[key as keyof typeof input];
-      if (value !== undefined) {
-        sets.push(`${column}=?`);
-        values.push(value as string | boolean | null);
-      }
+    const branch = rows[0];
+    if (!branch) throw new HttpError(404, "Branch not found.");
+    if (branch.code.toUpperCase() === "MAIN") {
+      throw new HttpError(409, "The main branch cannot be deleted.");
     }
-    if (sets.length) await connection.execute(`UPDATE branches SET ${sets.join(",")} WHERE id=?`, [...values, id]);
-    await connection.execute(
-      "INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details) VALUES (?, 'branch.updated', 'branch', ?, ?)",
-      [user.id, String(id), JSON.stringify(input)],
+
+    const [references] = await connection.execute<Array<RowDataPacket & {
+      TABLE_NAME: string;
+      COLUMN_NAME: string;
+    }>>(
+      `SELECT TABLE_NAME, COLUMN_NAME
+       FROM information_schema.COLUMNS
+       WHERE TABLE_SCHEMA=DATABASE()
+         AND TABLE_NAME <> 'branches'
+         AND COLUMN_NAME IN ('branch_id', 'source_branch_id', 'destination_branch_id')
+       ORDER BY TABLE_NAME, COLUMN_NAME`,
     );
-  }).then(() => ({ id, updated: true }));
+    const dependentTables = new Set<string>();
+    for (const reference of references) {
+      if (!/^[A-Za-z0-9_]+$/.test(reference.TABLE_NAME)
+        || !/^[A-Za-z0-9_]+$/.test(reference.COLUMN_NAME)) {
+        throw new Error("Unexpected branch reference metadata.");
+      }
+      const [matchingRows] = await connection.execute<Array<RowDataPacket & { found: number }>>(
+        `SELECT EXISTS (
+           SELECT 1 FROM \`${reference.TABLE_NAME}\`
+           WHERE \`${reference.COLUMN_NAME}\`=? LIMIT 1
+         ) AS found`,
+        [id],
+      );
+      if (Boolean(matchingRows[0]?.found)) dependentTables.add(reference.TABLE_NAME);
+    }
+    if (dependentTables.size) {
+      const referencesList = [...dependentTables].map((table) => table.replaceAll("_", " ")).join(", ");
+      throw new HttpError(
+        409,
+        `Cannot delete this branch while linked records exist in: ${referencesList}. Reassign or preserve those records first.`,
+      );
+    }
+
+    await connection.execute(
+      "INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details) VALUES (?, 'branch.deleted', 'branch', ?, ?)",
+      [user.id, String(id), JSON.stringify({ name: branch.name, code: branch.code })],
+    );
+    await connection.execute("DELETE FROM branches WHERE id=?", [id]);
+    return { id, deleted: true };
+  });
 }
 
 export async function assignBranchUser(userId: number, input: z.infer<typeof branchAssignmentSchema>, user: AuthUser) {

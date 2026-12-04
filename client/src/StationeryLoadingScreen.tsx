@@ -1,6 +1,7 @@
 import { Component, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from "react";
+import { useIsFetching } from "@tanstack/react-query";
 
-type NavigationLoadingOverlayProps = { pathname: string };
+type NavigationLoadingOverlayProps = { locationKey: string };
 type PageLoadErrorBoundaryProps = { children: ReactNode };
 type PageLoadErrorBoundaryState = { hasError: boolean };
 
@@ -30,34 +31,62 @@ export function StationeryLoadingScreen() {
   );
 }
 
-export function NavigationLoadingOverlay({ pathname }: NavigationLoadingOverlayProps) {
+export function NavigationLoadingOverlay({ locationKey }: NavigationLoadingOverlayProps) {
   const [visible, setVisible] = useState(false);
-  const previousPath = useRef(pathname);
-  const showTimer = useRef<number | null>(null);
+  const previousLocationKey = useRef(locationKey);
   const hideTimer = useRef<number | null>(null);
+  const maximumTimer = useRef<number | null>(null);
+  const active = useRef(false);
+  const routeChanged = useRef(false);
+  const isFetching = useIsFetching();
+  const finish = useRef<() => void>(() => undefined);
+  const start = useRef<() => void>(() => undefined);
 
   useEffect(() => {
-    if (previousPath.current === pathname) return;
-    previousPath.current = pathname;
-
-    if (showTimer.current !== null) window.clearTimeout(showTimer.current);
-    if (hideTimer.current !== null) window.clearTimeout(hideTimer.current);
-    setVisible(false);
-
-    showTimer.current = window.setTimeout(() => {
-      setVisible(true);
-      hideTimer.current = window.setTimeout(() => {
-        setVisible(false);
-        hideTimer.current = null;
-      }, 1_000);
-      showTimer.current = null;
-    }, 140);
-
-    return () => {
-      if (showTimer.current !== null) window.clearTimeout(showTimer.current);
+    finish.current = () => {
+      active.current = false;
+      routeChanged.current = false;
       if (hideTimer.current !== null) window.clearTimeout(hideTimer.current);
+      if (maximumTimer.current !== null) window.clearTimeout(maximumTimer.current);
+      hideTimer.current = null;
+      maximumTimer.current = null;
+      setVisible(false);
     };
-  }, [pathname]);
+    start.current = () => {
+      if (hideTimer.current !== null) window.clearTimeout(hideTimer.current);
+      if (maximumTimer.current !== null) window.clearTimeout(maximumTimer.current);
+      active.current = true;
+      routeChanged.current = false;
+      setVisible(true);
+      maximumTimer.current = window.setTimeout(() => finish.current(), 15_000);
+    };
+  });
+
+  useEffect(() => {
+    const handleNavigationStart = () => start.current();
+    window.addEventListener("smartpos:navigation-start", handleNavigationStart);
+    window.addEventListener("popstate", handleNavigationStart);
+    return () => {
+      window.removeEventListener("smartpos:navigation-start", handleNavigationStart);
+      window.removeEventListener("popstate", handleNavigationStart);
+      if (hideTimer.current !== null) window.clearTimeout(hideTimer.current);
+      if (maximumTimer.current !== null) window.clearTimeout(maximumTimer.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (previousLocationKey.current === locationKey) return;
+    previousLocationKey.current = locationKey;
+    if (!active.current) start.current();
+    routeChanged.current = true;
+  }, [locationKey]);
+
+  useEffect(() => {
+    if (!active.current || !routeChanged.current) return;
+    if (hideTimer.current !== null) window.clearTimeout(hideTimer.current);
+    if (isFetching > 0) return;
+    hideTimer.current = window.setTimeout(() => finish.current(), 180);
+  }, [isFetching, locationKey]);
 
   return visible ? <StationeryLoadingScreen /> : null;
 }

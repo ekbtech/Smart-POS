@@ -1,8 +1,23 @@
 import { describe, expect, it } from "vitest";
 import {
   calculateRefundAmount, calculateShiftExpectedCash, cashMovementsBatchSchema,
-  openShiftSchema, purchaseOrderSchema, receiveSchema,
+  closeShiftSchema, openShiftSchema, purchaseOrderSchema, receiveSchema,
+  updateCustomerSchema, updateSupplierSchema,
 } from "./operations.js";
+
+describe("customer and supplier updates", () => {
+  it("accepts partial contact updates but rejects empty or invalid updates", () => {
+    expect(updateCustomerSchema.safeParse({ phone: "0712345678" }).success).toBe(true);
+    expect(updateCustomerSchema.safeParse({}).success).toBe(false);
+    expect(updateCustomerSchema.safeParse({ unexpected: "field" }).success).toBe(false);
+    expect(updateCustomerSchema.safeParse({ email: "not-an-email" }).success).toBe(false);
+
+    expect(updateSupplierSchema.safeParse({ taxPin: "P051234567X" }).success).toBe(true);
+    expect(updateSupplierSchema.safeParse({}).success).toBe(false);
+    expect(updateSupplierSchema.safeParse({ unexpected: "field" }).success).toBe(false);
+    expect(updateSupplierSchema.safeParse({ email: "not-an-email" }).success).toBe(false);
+  });
+});
 
 describe("purchase and stock workflows", () => {
   it("accepts fractional stock receipts and rejects duplicate products in an order", () => {
@@ -75,6 +90,11 @@ describe("refund arithmetic", () => {
         ],
       }).success).toBe(true);
       expect(cashMovementsBatchSchema.safeParse({ items: [] }).success).toBe(false);
+    });
+
+    it("accepts cashier cash-count notes but rejects client-supplied reconciliation values", () => {
+      expect(closeShiftSchema.safeParse({ actualCash: "176.00", closingNotes: "Drawer counted" }).success).toBe(true);
+      expect(closeShiftSchema.safeParse({ actualCash: "176.00", expectedCash: "180.00" }).success).toBe(false);
     });
   });
 });

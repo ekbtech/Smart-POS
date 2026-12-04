@@ -63,7 +63,7 @@ type CashierRow = {
   netSales: string;
   payments: Record<string, string>;
   expenses: string;
-  expectedCash: string;
+  expectedCash?: string;
   shiftDurationSeconds: number;
 };
 
@@ -366,8 +366,15 @@ export async function getCashierMonitoring(user: MonitorUser, filters: MonitorFi
     transactions: 0, gross: new Decimal(0), refunds: new Decimal(0), net: new Decimal(0),
     payments: { cash: new Decimal(0), mpesa: new Decimal(0), card: new Decimal(0), bank_transfer: new Decimal(0), credit: new Decimal(0) },
   });
+  const cashierRows = user.roles.includes("admin")
+    ? rows
+    : rows.map((cashier) => {
+      const safeCashier = { ...cashier };
+      delete safeCashier.expectedCash;
+      return safeCashier;
+    });
   return {
-    cashiers: rows,
+    cashiers: cashierRows,
     updatedAt: new Date().toISOString(),
     totals: {
       online: rows.filter((cashier) => cashier.online).length,

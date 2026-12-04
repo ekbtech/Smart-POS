@@ -50,4 +50,31 @@ describe("cashier monitoring access and filters", () => {
     }, cashierMonitorFiltersSchema.parse({ scope: "shift" }))).rejects.toMatchObject({ status: 403 });
     expect(queryMock).not.toHaveBeenCalled();
   });
+
+  it("omits expected drawer cash from manager monitoring responses", async () => {
+    queryMock.mockImplementation(async (sql: string) => {
+      if (sql.includes("FROM users u")) return [{
+        id: 8, name: "Cashier", username: "cashier", employee_number: "C-8",
+        branch_id: 3, branch_name: "Main", roles: "cashier", online: 0,
+        login_at: null, last_activity_at: null, shift_id: 12, shift_status: "open",
+        shift_opened_at: new Date("2026-01-01T08:00:00Z"), shift_closed_at: null,
+        counter_number: "Till 1", opening_cash: "10.00",
+      }];
+      if (sql.includes("SELECT s.cashier_id, COUNT(*)")) return [{ cashier_id: 8, transactions: 1, gross: "20.00", discounts: "0.00" }];
+      if (sql.includes("SELECT s.cashier_id, sp.method")) return [{ cashier_id: 8, method: "cash", amount: "15.00" }];
+      if (sql.includes("SELECT s.cashier_id, COALESCE(SUM(r.total)")) return [{ cashier_id: 8, refunds: "0.00" }];
+      if (sql.includes("SELECT sh.id AS shift_id")) return [{
+        shift_id: 12, cash_sales: "15.00", cash_expenses: "0.00",
+        deposits: "0.00", withdrawals: "0.00", approved_expenses: "0.00",
+      }];
+      return [];
+    });
+    const filters = cashierMonitorFiltersSchema.parse({ scope: "shift" });
+
+    const managerResult = await getCashierMonitoring(manager, filters);
+    expect(managerResult.cashiers[0]).not.toHaveProperty("expectedCash");
+
+    const adminResult = await getCashierMonitoring({ ...manager, roles: ["admin"] }, filters);
+    expect(adminResult.cashiers[0]).toHaveProperty("expectedCash", "25.00");
+  });
 });

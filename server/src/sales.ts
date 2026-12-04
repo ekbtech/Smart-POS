@@ -254,10 +254,13 @@ export async function holdSale(input: z.infer<typeof heldSaleSchema>, user: Auth
 export async function listHeldSales(user: AuthUser) {
   const [rows] = await pool.execute<Array<RowDataPacket & {
     id: number; hold_number: string; discount: string; cart: string;
+    customer_id: number | null; customer_name: string | null; customer_phone: string | null;
     created_at: Date; cashier_name: string;
   }>>(
-    `SELECT h.id, h.hold_number, h.discount, h.cart, h.created_at, u.name AS cashier_name
+    `SELECT h.id, h.hold_number, h.discount, h.cart, h.customer_id, h.created_at,
+            c.name AS customer_name, c.phone AS customer_phone, u.name AS cashier_name
      FROM held_sales h JOIN users u ON u.id = h.cashier_id
+     LEFT JOIN customers c ON c.id = h.customer_id
      WHERE h.branch_id = ? AND h.cashier_id = ? ORDER BY h.created_at DESC LIMIT 100`,
     [user.branchId, user.id],
   );
@@ -265,6 +268,9 @@ export async function listHeldSales(user: AuthUser) {
     id: row.id,
     holdNumber: row.hold_number,
     discount: row.discount,
+    customerId: row.customer_id,
+    customerName: row.customer_name,
+    customerPhone: row.customer_phone,
     items: typeof row.cart === "string" ? JSON.parse(row.cart) : row.cart,
     createdAt: row.created_at,
     cashierName: row.cashier_name,
@@ -274,12 +280,20 @@ export async function listHeldSales(user: AuthUser) {
 export async function retrieveHeldSale(id: number, user: AuthUser) {
   return withTransaction(async (connection) => {
     const [rows] = await connection.execute<Array<RowDataPacket & {
-      id: number; hold_number: string; discount: string; cart: string;
+      id: number; hold_number: string; discount: string; cart: string; customer_id: number | null;
     }>>(
-      "SELECT id, hold_number, discount, cart FROM held_sales WHERE id = ? AND branch_id = ? AND cashier_id = ? FOR UPDATE",
+      "SELECT id, hold_number, discount, cart, customer_id FROM held_sales WHERE id = ? AND branch_id = ? AND cashier_id = ? FOR UPDATE",
       [id, user.branchId, user.id],
     );
     if (!rows[0]) throw new HttpError(404, "Held sale not found.");
+    let customer: { name: string; phone: string | null } | null = null;
+    if (rows[0].customer_id) {
+      const [customers] = await connection.execute<Array<RowDataPacket & { name: string; phone: string | null }>>(
+        "SELECT name, phone FROM customers WHERE id = ?",
+        [rows[0].customer_id],
+      );
+      customer = customers[0] ?? null;
+    }
     await connection.execute("DELETE FROM held_sales WHERE id = ?", [id]);
     await connection.execute(
       "INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details) VALUES (?, 'sale.retrieved', 'held_sale', ?, ?)",
@@ -289,6 +303,9 @@ export async function retrieveHeldSale(id: number, user: AuthUser) {
       id: rows[0].id,
       holdNumber: rows[0].hold_number,
       discount: rows[0].discount,
+      customerId: rows[0].customer_id,
+      customerName: customer?.name ?? null,
+      customerPhone: customer?.phone ?? null,
       items: typeof rows[0].cart === "string" ? JSON.parse(rows[0].cart) : rows[0].cart,
     };
   });

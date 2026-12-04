@@ -16,7 +16,7 @@ export const staffRoles = [
 export const manageableModuleIds = new Set([
   "dashboard", "pos", "sales", "products", "inventory", "purchases", "stock_receiving", "suppliers",
   "customers", "expenses", "shifts", "reports", "permissions",
-  "branches", "sync_monitor", "backups", "price_history", "notifications", "receipts", "comparisons",
+  "branches", "sync_monitor", "backups", "price_history", "notifications", "receipts",
   "cashier_monitoring",
   "transaction_own", "transaction_all", "transaction_details", "transaction_print",
   "transaction_reprint", "transaction_export", "transaction_cancel", "transaction_refund",
@@ -80,8 +80,36 @@ export function canAssignStaffRole(actor: AuthUser, role: (typeof staffRoles)[nu
   return actor.roles.includes("admin") && staffRoles.includes(role);
 }
 
-export async function listStaff(branchId: number, search: string) {
-  return query<Array<{
+export async function listStaff(
+  branchId: number | null,
+  search: string,
+  role: string,
+  active: boolean | null,
+  page: number,
+  pageSize: number,
+) {
+  const where = `(? IS NULL OR u.branch_id = ?)
+    AND (? = '' OR u.name LIKE CONCAT('%', ?, '%') OR u.email LIKE CONCAT('%', ?, '%')
+      OR u.username LIKE CONCAT('%', ?, '%') OR e.employee_number LIKE CONCAT('%', ?, '%'))
+    AND (? = '' OR EXISTS (
+      SELECT 1 FROM user_roles filter_ur JOIN roles filter_r ON filter_r.id = filter_ur.role_id
+      WHERE filter_ur.user_id = u.id AND filter_r.name = ?
+    ))
+    AND (? IS NULL OR u.is_active = ?)`;
+  const values = [
+    branchId, branchId, search, search, search, search, search,
+    role, role, active, active,
+  ];
+  const [countRows, users] = await Promise.all([
+    query<Array<{ total: number } & RowDataPacket>>(
+      `SELECT COUNT(DISTINCT u.id) AS total
+       FROM users u
+       JOIN branches b ON b.id = u.branch_id
+       LEFT JOIN employees e ON e.user_id = u.id
+       WHERE ${where}`,
+      values,
+    ),
+    query<Array<{
     id: number;
     name: string;
     email: string;
@@ -114,12 +142,15 @@ export async function listStaff(branchId: number, search: string) {
      LEFT JOIN user_roles ur ON ur.user_id = u.id
      LEFT JOIN roles r ON r.id = ur.role_id
      LEFT JOIN user_permissions up ON up.user_id = u.id
-     WHERE u.branch_id = ? AND (? = '' OR u.name LIKE CONCAT('%', ?, '%') OR u.email LIKE CONCAT('%', ?, '%') OR u.username LIKE CONCAT('%', ?, '%') OR e.employee_number LIKE CONCAT('%', ?, '%'))
+     WHERE ${where}
      GROUP BY u.id, u.name, u.email, u.username, u.branch_id, b.name, u.default_landing, u.is_active, u.created_at,
               d.name, e.employee_number, e.job_title, e.phone, e.hired_at
-     ORDER BY u.name LIMIT 250`,
-    [branchId, search, search, search, search, search],
-  );
+     ORDER BY u.name, u.id
+     LIMIT ? OFFSET ?`,
+      [...values, pageSize, (page - 1) * pageSize],
+    ),
+  ]);
+  return { users, total: Number(countRows[0]?.total ?? 0) };
 }
 
 export async function listDepartments() {

@@ -21,7 +21,7 @@ import { isAllowedClientOrigin } from "./origin-policy.js";
 import { getQzSigningCredentials, signQzRequest } from "./qz-printing.js";
 import {
   canAssignStaffRole, createStaff, createStaffSchema, listBranches, listDepartments, listRolePermissions,
-  listStaff, listStaffActivity, manageableModuleIds, modulePermissionOverridesSchema, modulePermissionsSchema,
+  listStaff, listStaffActivity, manageableModuleIds, modulePermissionOverridesSchema, modulePermissionsSchema, staffRoles,
   resetStaffPassword, resetStaffPasswordSchema,
   setStaffStatus, staffStatusSchema, updateRolePermissions, updateStaff, updateStaffSchema,
 } from "./staff.js";
@@ -37,6 +37,9 @@ import {
 } from "./cashier-monitoring.js";
 import { getBranchReport, parseReportRange } from "./reports.js";
 import {
+  getReportComparison, getReportComparisonOptions, parseComparisonFilters,
+} from "./comparisons.js";
+import {
   addCashMovement, addCashMovements, adjustmentSchema, approvePurchaseOrder, cashMovementSchema,
   cashMovementsBatchSchema, closeShift, closeShiftSchema,
   createCustomer, createExpense, createPurchaseOrder, createRefund, createSupplier, customerSchema,
@@ -45,9 +48,12 @@ import {
   getPurchaseOrder, getStockMovements, listInventory, listPurchaseOrders, listRefunds, listSuppliers, openShift,
   openShiftSchema, purchaseOrderSchema, receivePurchaseOrder, receiveSchema, refundSchema, adjustInventory,
   cancelPendingSale, cancelSaleSchema,
-  supplierSchema, completeStockTake, createStockTake, getStockTake, listExpiryBatches, listStockTakes,
+  supplierSchema, updateSupplierSchema, updateSupplier, deleteSupplier,
+  updateCustomerSchema, updateCustomer, deleteCustomer,
+  completeStockTake, createStockTake, getStockTake, listExpiryBatches, listStockTakes,
   stockTakeCompletionSchema, stockTakeSchema, createInventoryTransfer, dispatchInventoryTransfer,
   getInventoryTransfer, inventoryTransferReceiptSchema, inventoryTransferSchema, listInventoryTransfers,
+  saveShiftInvestigationNotes, shiftInvestigationSchema,
   listTransferBranches, receiveInventoryTransfer,
 } from "./operations.js";
 import {
@@ -77,7 +83,7 @@ import {
 } from "./transactions.js";
 import {
   assignBranchUser, branchAssignmentSchema, branchSchema, createBranch, createDatabaseBackup,
-  getBackupSettings, getNotificationSettings, listBackups, listBranches as listEnterpriseBranches, listElectronicReceipts,
+  deleteBranch, getBackupSettings, getNotificationSettings, listBackups, listBranches as listEnterpriseBranches, listElectronicReceipts,
   getDailyEvaluation, dailyEvaluationQuerySchema, listNotifications, listOfflineSync, listPriceHistory, notificationSendSchema,
   notificationSettingsSchema, offlineSyncSchema, priceHistorySchema, sendWhatsAppNotification,
   updateBackupSettings, updateBranch, updateBranchSchema, updateNotificationSettings,
@@ -218,6 +224,11 @@ app.patch("/api/branches/:id", authenticate, requireRoles("admin"), (req, res, n
     handleOperation(() => updateBranch(id, input, req.user!), res, next);
   } catch (error) { next(error); }
 });
+app.delete("/api/branches/:id", authenticate, requireRoles("admin"), (req, res, next) => {
+  const id = positiveId(req.params.id);
+  if (!id) { res.status(400).json({ error: "Invalid branch ID." }); return; }
+  handleOperation(() => deleteBranch(id, req.user!), res, next);
+});
 app.post("/api/users/:id/branch-assignment", authenticate, requireRoles("admin"), (req, res, next) => {
   const id = positiveId(req.params.id);
   if (!id) { res.status(400).json({ error: "Invalid user ID." }); return; }
@@ -259,6 +270,7 @@ app.post("/api/sync-monitor/offline-sales", authenticate, authenticatePos, requi
         [input.offlineId, syncUser.branchId, syncUser.id, JSON.stringify(input)],
       );
       const sale = await createSale({
+        customerId: input.customerId,
         items: input.items,
         discount: input.discount,
         cashReceived: input.cashReceived ?? undefined,
@@ -625,11 +637,29 @@ app.get("/api/staff/departments", authenticate, requireRoles("admin"), async (_r
 
 app.get("/api/staff", authenticate, requireRoles("admin"), async (req, res, next) => {
   try {
-    const search = typeof req.query.search === "string" ? req.query.search.trim().slice(0, 100) : "";
-    const branchId = positiveQueryInteger(req.query.branchId, req.user!.branchId, Number.MAX_SAFE_INTEGER);
-    if (!branchId) { res.status(400).json({ error: "Invalid branch ID." }); return; }
-    const users = await listStaff(branchId, search);
-    res.json({ staff: users.map((user) => ({
+    const searchParam = req.query.search;
+    const search = typeof searchParam === "string" ? searchParam.trim().slice(0, 100) : "";
+    const allBranches = req.query.allBranches === "true";
+    const branchId = allBranches ? null : positiveQueryInteger(req.query.branchId, req.user!.branchId, Number.MAX_SAFE_INTEGER);
+    const roleParam = req.query.role;
+    const role = typeof roleParam === "string" ? roleParam : "";
+    const status = req.query.status;
+    const active = status === undefined || status === "" ? null
+      : status === "true" ? true : status === "false" ? false : undefined;
+    const page = positiveQueryInteger(req.query.page, 1, 1_000_000);
+    const pageSize = positiveQueryInteger(req.query.pageSize, 25, 100);
+    if ((searchParam !== undefined && typeof searchParam !== "string")
+      || (roleParam !== undefined && typeof roleParam !== "string")
+      || (req.query.allBranches !== undefined && req.query.allBranches !== "true" && req.query.allBranches !== "false")
+      || (allBranches && req.query.branchId !== undefined)
+      || branchId === undefined
+      || (role && !staffRoles.some((staffRole) => staffRole === role))
+      || active === undefined || !page || !pageSize) {
+      res.status(400).json({ error: "Invalid staff list filters." });
+      return;
+    }
+    const result = await listStaff(branchId, search, role, active, page, pageSize);
+    res.json({ staff: result.users.map((user) => ({
       id: user.id,
       name: user.name,
       email: user.email,
@@ -652,7 +682,12 @@ app.get("/api/staff", authenticate, requireRoles("admin"), async (req, res, next
           return { moduleId, allowed: allowed === "1" };
         })
         : [],
-    })) });
+    })), pagination: {
+      page,
+      pageSize,
+      total: result.total,
+      totalPages: Math.ceil(result.total / pageSize),
+    } });
   } catch (error) {
     next(error);
   }
@@ -1209,7 +1244,7 @@ app.get("/api/suppliers", authenticate, requireModule("suppliers"), async (_req,
     const suppliers = await listSuppliers();
     res.json({ suppliers: suppliers.map((supplier) => ({
       id: supplier.id, name: supplier.name, contactName: supplier.contact_name, email: supplier.email,
-      phone: supplier.phone, taxPin: supplier.tax_pin,
+      phone: supplier.phone, address: supplier.address, taxPin: supplier.tax_pin,
     })) });
   } catch (error) {
     next(error);
@@ -1223,6 +1258,23 @@ app.post("/api/suppliers", authenticate, requireModule("suppliers"), requireRole
   } catch (error) {
     next(error);
   }
+});
+
+app.patch("/api/suppliers/:id", authenticate, requireModule("suppliers"), requireRoles("admin", "manager", "procurement_officer"), (req, res, next) => {
+  const id = positiveId(req.params.id ?? "");
+  if (!id) { res.status(400).json({ error: "Invalid supplier ID." }); return; }
+  try {
+    const input = updateSupplierSchema.parse(req.body);
+    handleOperation(() => updateSupplier(id, input, req.user!), res, next);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.delete("/api/suppliers/:id", authenticate, requireModule("suppliers"), requireRoles("admin", "manager", "procurement_officer"), (req, res, next) => {
+  const id = positiveId(req.params.id ?? "");
+  if (!id) { res.status(400).json({ error: "Invalid supplier ID." }); return; }
+  handleOperation(() => deleteSupplier(id, req.user!), res, next);
 });
 
 app.get("/api/purchase-requests/catalogue", authenticate, requireModule("purchases"), async (_req, res, next) => {
@@ -1379,6 +1431,7 @@ app.get("/api/customers", authenticate, requireModule("customers"), async (req, 
     const customers = await listCustomers(search);
     res.json({ customers: customers.map((customer) => ({
       id: customer.id, name: customer.name, phone: customer.phone, email: customer.email,
+      address: customer.address,
       createdAt: customer.created_at.toISOString(), salesCount: Number(customer.sales_count),
       lifetimeValue: customer.lifetime_value,
     })) });
@@ -1396,6 +1449,23 @@ app.post("/api/customers", authenticate, requireModule("customers"), requireRole
   }
 });
 
+app.patch("/api/customers/:id", authenticate, requireModule("customers"), requireRoles("admin", "manager", "cashier", "accountant"), (req, res, next) => {
+  const id = positiveId(req.params.id ?? "");
+  if (!id) { res.status(400).json({ error: "Invalid customer ID." }); return; }
+  try {
+    const input = updateCustomerSchema.parse(req.body);
+    handleOperation(() => updateCustomer(id, input, req.user!), res, next);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.delete("/api/customers/:id", authenticate, requireModule("customers"), requireRoles("admin", "manager"), (req, res, next) => {
+  const id = positiveId(req.params.id ?? "");
+  if (!id) { res.status(400).json({ error: "Invalid customer ID." }); return; }
+  handleOperation(() => deleteCustomer(id, req.user!), res, next);
+});
+
 app.get("/api/shifts/active", authenticate, requireModule("shifts"), (req, res, next) => {
   handleOperation(async () => ({ shift: await getActiveShift(req.user!) }), res, next);
 });
@@ -1408,6 +1478,17 @@ app.get("/api/shifts/records/:id", authenticate, requireModule("shifts"), requir
   const id = positiveId(req.params.id ?? "");
   if (!id) { res.status(400).json({ error: "Invalid shift ID." }); return; }
   handleOperation(() => getShiftRecordDetails(id, req.user!), res, next);
+});
+
+app.post("/api/shifts/records/:id/review", authenticate, requireModule("shifts"), requireRoles("admin"), (req, res, next) => {
+  const id = positiveId(req.params.id ?? "");
+  if (!id) { res.status(400).json({ error: "Invalid shift ID." }); return; }
+  try {
+    const input = shiftInvestigationSchema.parse(req.body);
+    handleOperation(() => saveShiftInvestigationNotes(id, input, req.user!), res, next);
+  } catch (error) {
+    next(error);
+  }
 });
 
 app.get("/api/shifts/close-summary", authenticate, requireModule("shifts"), requireRoles("admin", "manager", "cashier"), (req, res, next) => {
@@ -1508,6 +1589,21 @@ app.get("/api/reports/daily-evaluation", authenticate, requireModule("reports"),
   try {
     const input = dailyEvaluationQuerySchema.parse(req.query);
     handleOperation(() => getDailyEvaluation(req.user!, input.date, input.branchId), res, next);
+  } catch (error) {
+    next(error);
+  }
+});
+app.get("/api/reports/comparisons/options", authenticate, requireModule("reports"), requireRoles("admin", "manager", "accountant"), async (req, res, next) => {
+  try {
+    res.json(await getReportComparisonOptions(req.user!));
+  } catch (error) {
+    next(error);
+  }
+});
+app.get("/api/reports/comparisons", authenticate, requireModule("reports"), requireRoles("admin", "manager", "accountant"), async (req, res, next) => {
+  try {
+    const filters = parseComparisonFilters(req.query as Record<string, unknown>);
+    res.json(await getReportComparison(req.user!, filters));
   } catch (error) {
     next(error);
   }

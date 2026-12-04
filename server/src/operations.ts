@@ -49,6 +49,8 @@ export const supplierSchema = z.object({
   address: z.string().trim().max(500).optional(),
   taxPin: z.string().trim().max(30).optional(),
 }).strict();
+export const updateSupplierSchema = supplierSchema.partial().strict()
+  .refine((value) => Object.keys(value).length > 0, "Provide at least one supplier field to update.");
 
 export const purchaseOrderSchema = z.object({
   supplierId: z.number().int().positive(),
@@ -122,6 +124,8 @@ export const customerSchema = z.object({
   email: z.union([z.email().max(254), z.literal("")]).optional(),
   address: z.string().trim().max(500).optional(),
 }).strict();
+export const updateCustomerSchema = customerSchema.partial().strict()
+  .refine((value) => Object.keys(value).length > 0, "Provide at least one customer field to update.");
 
 export const openShiftSchema = z.object({
   openingCash: z.string().regex(/^\d{1,10}(\.\d{1,2})?$/),
@@ -129,7 +133,13 @@ export const openShiftSchema = z.object({
   openingNotes: z.string().trim().max(1000).optional(),
   openedAt: z.iso.datetime().optional(),
 }).strict();
-export const closeShiftSchema = z.object({ actualCash: z.string().regex(/^\d{1,10}(\.\d{1,2})?$/) }).strict();
+export const closeShiftSchema = z.object({
+  actualCash: z.string().regex(/^\d{1,10}(\.\d{1,2})?$/),
+  closingNotes: z.string().trim().max(1000).optional(),
+}).strict();
+export const shiftInvestigationSchema = z.object({
+  investigationNotes: z.string().trim().min(3).max(2000),
+}).strict();
 export const cashMovementSchema = z.object({
   type: z.enum(["deposit", "withdrawal"]),
   amount,
@@ -854,8 +864,8 @@ export async function receiveInventoryTransfer(
 }
 
 export async function listSuppliers() {
-  return query<Array<{ id: number; name: string; contact_name: string | null; email: string | null; phone: string | null; tax_pin: string | null } & RowDataPacket>>(
-    "SELECT id, name, contact_name, email, phone, tax_pin FROM suppliers WHERE is_active = TRUE ORDER BY name LIMIT 250",
+  return query<Array<{ id: number; name: string; contact_name: string | null; email: string | null; phone: string | null; address: string | null; tax_pin: string | null } & RowDataPacket>>(
+    "SELECT id, name, contact_name, email, phone, address, tax_pin FROM suppliers WHERE is_active = TRUE ORDER BY name LIMIT 250",
   );
 }
 
@@ -868,6 +878,65 @@ export async function createSupplier(input: z.infer<typeof supplierSchema>, user
     const id = (result as { insertId: number }).insertId;
     await writeAudit(connection, user.id, "supplier.created", "supplier", id, { name: input.name });
     return { id, name: input.name };
+  });
+}
+
+export async function updateSupplier(id: number, input: z.infer<typeof updateSupplierSchema>, user: OperationUser) {
+  return withTransaction(async (connection) => {
+    const [suppliers] = await connection.execute<Array<{ id: number } & RowDataPacket>>(
+      "SELECT id FROM suppliers WHERE id = ? AND is_active = TRUE FOR UPDATE",
+      [id],
+    );
+    if (!suppliers[0]) throw new HttpError(404, "Supplier not found.");
+
+    const assignments: string[] = [];
+    const values: Array<string | null> = [];
+    const add = (column: string, value: string | undefined) => {
+      if (value === undefined) return;
+      assignments.push(`${column} = ?`);
+      values.push(value || null);
+    };
+    add("name", input.name);
+    add("contact_name", input.contactName);
+    add("email", input.email);
+    add("phone", input.phone);
+    add("address", input.address);
+    add("tax_pin", input.taxPin);
+    await connection.execute(`UPDATE suppliers SET ${assignments.join(", ")} WHERE id = ?`, [...values, id]);
+    await writeAudit(connection, user.id, "supplier.updated", "supplier", id, { fields: Object.keys(input) });
+    return { id, updated: true };
+  });
+}
+
+export async function deleteSupplier(id: number, user: OperationUser) {
+  return withTransaction(async (connection) => {
+    const [suppliers] = await connection.execute<Array<{ id: number; name: string } & RowDataPacket>>(
+      "SELECT id, name FROM suppliers WHERE id = ? AND is_active = TRUE FOR UPDATE",
+      [id],
+    );
+    if (!suppliers[0]) throw new HttpError(404, "Supplier not found.");
+    const [orders] = await connection.execute<Array<{ total: number } & RowDataPacket>>(
+      "SELECT COUNT(*) AS total FROM purchase_orders WHERE supplier_id = ?",
+      [id],
+    );
+    const [requests] = await connection.execute<Array<{ total: number } & RowDataPacket>>(
+      "SELECT COUNT(*) AS total FROM purchase_requests WHERE supplier_id = ?",
+      [id],
+    );
+    const linkedRecords = [
+      Number(orders[0]?.total ?? 0) > 0
+        ? `${Number(orders[0].total)} purchase order${Number(orders[0].total) === 1 ? "" : "s"}`
+        : "",
+      Number(requests[0]?.total ?? 0) > 0
+        ? `${Number(requests[0].total)} purchase request${Number(requests[0].total) === 1 ? "" : "s"}`
+        : "",
+    ].filter(Boolean);
+    if (linkedRecords.length) {
+      throw new HttpError(409, `Cannot delete this supplier because it is linked to ${linkedRecords.join(" and ")}. Existing purchase records were preserved.`);
+    }
+    await connection.execute("DELETE FROM suppliers WHERE id = ?", [id]);
+    await writeAudit(connection, user.id, "supplier.deleted", "supplier", id, { name: suppliers[0].name });
+    return { id, deleted: true };
   });
 }
 
@@ -1182,8 +1251,8 @@ export async function receivePurchaseOrder(
 }
 
 export async function listCustomers(search: string) {
-  return query<Array<{ id: number; name: string; phone: string | null; email: string | null; created_at: Date; sales_count: number; lifetime_value: string } & RowDataPacket>>(
-    `SELECT c.id, c.name, c.phone, c.email, c.created_at, COUNT(s.id) AS sales_count,
+  return query<Array<{ id: number; name: string; phone: string | null; email: string | null; address: string | null; created_at: Date; sales_count: number; lifetime_value: string } & RowDataPacket>>(
+    `SELECT c.id, c.name, c.phone, c.email, c.address, c.created_at, COUNT(s.id) AS sales_count,
             COALESCE(SUM(CASE WHEN s.status = 'completed' THEN s.total ELSE 0 END), 0) AS lifetime_value
      FROM customers c LEFT JOIN sales s ON s.customer_id = c.id
      WHERE (? = '' OR c.name LIKE CONCAT('%', ?, '%') OR c.phone = ?)
@@ -1206,6 +1275,70 @@ export async function createCustomer(input: z.infer<typeof customerSchema>, user
   } catch (error) {
     throw error;
   }
+}
+
+export async function updateCustomer(id: number, input: z.infer<typeof updateCustomerSchema>, user: OperationUser) {
+  return withTransaction(async (connection) => {
+    const [customers] = await connection.execute<Array<{ id: number } & RowDataPacket>>(
+      "SELECT id FROM customers WHERE id = ? FOR UPDATE",
+      [id],
+    );
+    if (!customers[0]) throw new HttpError(404, "Customer not found.");
+
+    const assignments: string[] = [];
+    const values: Array<string | null> = [];
+    const add = (column: string, value: string | undefined) => {
+      if (value === undefined) return;
+      assignments.push(`${column} = ?`);
+      values.push(value || null);
+    };
+    add("name", input.name);
+    add("phone", input.phone);
+    add("email", input.email);
+    add("address", input.address);
+    await connection.execute(`UPDATE customers SET ${assignments.join(", ")} WHERE id = ?`, [...values, id]);
+    await writeAudit(connection, user.id, "customer.updated", "customer", id, { fields: Object.keys(input) });
+    return { id, updated: true };
+  });
+}
+
+export async function deleteCustomer(id: number, user: OperationUser) {
+  return withTransaction(async (connection) => {
+    const [customers] = await connection.execute<Array<{ id: number; name: string } & RowDataPacket>>(
+      "SELECT id, name FROM customers WHERE id = ? FOR UPDATE",
+      [id],
+    );
+    if (!customers[0]) throw new HttpError(404, "Customer not found.");
+    const [sales] = await connection.execute<Array<{ total: number } & RowDataPacket>>(
+      "SELECT COUNT(*) AS total FROM sales WHERE customer_id = ?",
+      [id],
+    );
+    const [heldSales] = await connection.execute<Array<{ total: number } & RowDataPacket>>(
+      "SELECT COUNT(*) AS total FROM held_sales WHERE customer_id = ?",
+      [id],
+    );
+    const [notifications] = await connection.execute<Array<{ total: number } & RowDataPacket>>(
+      "SELECT COUNT(*) AS total FROM notifications WHERE customer_id = ?",
+      [id],
+    );
+    const linkedRecords = [
+      Number(sales[0]?.total ?? 0) > 0
+        ? `${Number(sales[0].total)} sale${Number(sales[0].total) === 1 ? "" : "s"}`
+        : "",
+      Number(heldSales[0]?.total ?? 0) > 0
+        ? `${Number(heldSales[0].total)} held sale${Number(heldSales[0].total) === 1 ? "" : "s"}`
+        : "",
+      Number(notifications[0]?.total ?? 0) > 0
+        ? `${Number(notifications[0].total)} notification${Number(notifications[0].total) === 1 ? "" : "s"}`
+        : "",
+    ].filter(Boolean);
+    if (linkedRecords.length) {
+      throw new HttpError(409, `Cannot delete this customer because it is linked to ${linkedRecords.join(", ")}. Existing transaction records were preserved.`);
+    }
+    await connection.execute("DELETE FROM customers WHERE id = ?", [id]);
+    await writeAudit(connection, user.id, "customer.deleted", "customer", id, { name: customers[0].name });
+    return { id, deleted: true };
+  });
 }
 
 export async function getActiveShift(user: OperationUser) {
@@ -1311,12 +1444,22 @@ export async function addCashMovements(
 type ShiftRecordRow = RowDataPacket & {
   id: number; branch_id: number; cashier_id: number; cashier_name: string; counter_number: string | null;
   opening_cash: string; opening_notes: string | null; opened_at: Date; closed_at: Date | null; status: "open" | "closed";
-  closing_expected: string | null; closing_actual: string | null; total_sales: string; transaction_count: number;
+  closing_expected: string | null; closing_actual: string | null; closing_notes: string | null;
+  closed_by_name: string | null; reviewed_by_name: string | null; reviewed_at: Date | null;
+  investigation_notes: string | null; total_sales: string; transaction_count: number;
   cash_sales: string; cash_in: string; cash_out: string; cash_refunds: string; cash_expenses: string;
 };
 
+function canReviewShiftReconciliation(user: OperationUser): boolean {
+  return user.roles.includes("admin");
+}
+
+function canViewBranchShiftRecords(user: OperationUser): boolean {
+  return user.roles.some((role) => ["admin", "manager"].includes(role));
+}
+
 async function loadShiftRecords(user: OperationUser, shiftId?: number) {
-  const canViewBranch = user.roles.some((role) => ["admin", "manager"].includes(role));
+  const canViewBranch = canViewBranchShiftRecords(user);
   const conditions = ["cs.branch_id = ?"];
   const parameters: number[] = [user.branchId];
   if (!canViewBranch) {
@@ -1330,7 +1473,9 @@ async function loadShiftRecords(user: OperationUser, shiftId?: number) {
   return query<ShiftRecordRow[]>(
     `SELECT cs.id, cs.branch_id, cs.cashier_id, u.name AS cashier_name, cs.counter_number,
             cs.opening_cash, cs.opening_notes, cs.opened_at, cs.closed_at, cs.status,
-            cs.closing_expected, cs.closing_actual,
+            cs.closing_expected, cs.closing_actual, cs.closing_notes,
+            closer.name AS closed_by_name, reviewer.name AS reviewed_by_name,
+            cs.reviewed_at, cs.investigation_notes,
             COALESCE(sales.total_sales, 0) AS total_sales,
             COALESCE(sales.transaction_count, 0) AS transaction_count,
             COALESCE(pay.cash_sales, 0) AS cash_sales,
@@ -1339,6 +1484,8 @@ async function loadShiftRecords(user: OperationUser, shiftId?: number) {
             COALESCE(exp.cash_expenses, 0) AS cash_expenses
      FROM cashier_shifts cs
      JOIN users u ON u.id = cs.cashier_id
+     LEFT JOIN users closer ON closer.id = cs.closed_by
+     LEFT JOIN users reviewer ON reviewer.id = cs.reviewed_by
      LEFT JOIN (
        SELECT shift_id, SUM(total) AS total_sales, COUNT(*) AS transaction_count
        FROM sales WHERE status = 'completed' AND shift_id IS NOT NULL GROUP BY shift_id
@@ -1372,7 +1519,7 @@ async function loadShiftRecords(user: OperationUser, shiftId?: number) {
   );
 }
 
-function mapShiftRecord(row: ShiftRecordRow) {
+function mapShiftRecord(row: ShiftRecordRow, user: OperationUser) {
   const calculatedExpected = calculateShiftExpectedCash({
     openingCash: row.opening_cash,
     cashSales: row.cash_sales,
@@ -1385,7 +1532,7 @@ function mapShiftRecord(row: ShiftRecordRow) {
   const difference = row.closing_actual === null
     ? null
     : new Decimal(row.closing_actual).minus(expectedCash).toDecimalPlaces(2).toFixed(2);
-  return {
+  const shift = {
     id: row.id,
     shiftNumber: `SH-${String(row.id).padStart(6, "0")}`,
     cashierId: row.cashier_id,
@@ -1399,20 +1546,29 @@ function mapShiftRecord(row: ShiftRecordRow) {
     totalSales: row.total_sales,
     transactionCount: Number(row.transaction_count),
     cashSales: row.cash_sales,
+    actualCash: row.closing_actual,
+    closingNotes: row.closing_notes,
+  };
+  if (!canReviewShiftReconciliation(user)) return shift;
+  return {
+    ...shift,
     cashIn: row.cash_in,
     cashOut: row.cash_out,
     cashRefunds: row.cash_refunds,
     cashExpenses: row.cash_expenses,
     expectedCash,
-    actualCash: row.closing_actual,
     difference,
+    closedBy: row.closed_by_name,
+    reviewedBy: row.reviewed_by_name,
+    reviewedAt: row.reviewed_at?.toISOString() ?? null,
+    investigationNotes: row.investigation_notes,
   };
 }
 
 export async function listShiftRecords(user: OperationUser) {
   const rows = await loadShiftRecords(user);
-  const shifts = rows.map(mapShiftRecord);
-  const sum = (field: "cashSales" | "totalSales" | "cashIn" | "cashOut") =>
+  const shifts = rows.map((row) => mapShiftRecord(row, user));
+  const sum = (field: "cashSales" | "totalSales") =>
     shifts.reduce((total, shift) => total.plus(shift[field]), new Decimal(0)).toDecimalPlaces(2).toFixed(2);
   const activeShifts = shifts.filter((shift) => shift.status === "open").length;
   return {
@@ -1421,8 +1577,8 @@ export async function listShiftRecords(user: OperationUser) {
       activeShifts,
       totalCashSales: sum("cashSales"),
       totalShiftSales: sum("totalSales"),
-      cashIn: sum("cashIn"),
-      cashOut: sum("cashOut"),
+      cashIn: rows.reduce((total, row) => total.plus(row.cash_in), new Decimal(0)).toDecimalPlaces(2).toFixed(2),
+      cashOut: rows.reduce((total, row) => total.plus(row.cash_out), new Decimal(0)).toDecimalPlaces(2).toFixed(2),
       pendingReconciliation: activeShifts,
       closedShifts: shifts.filter((shift) => shift.status === "closed").length,
     },
@@ -1443,7 +1599,7 @@ export async function getShiftRecordDetails(id: number, user: OperationUser) {
     [id],
   );
   return {
-    shift: mapShiftRecord(rows[0]),
+    shift: mapShiftRecord(rows[0], user),
     movements: movements.map((movement) => ({
       id: movement.id, type: movement.movement_type, amount: movement.amount,
       reason: movement.description, reference: movement.reference,
@@ -1468,13 +1624,14 @@ export async function getShiftCloseSummary(user: OperationUser) {
     [shiftId],
   );
   const payments = await query<Array<{
-    cash_sales: string; card_sales: string; mobile_sales: string; bank_transfer_sales: string;
+    cash_sales: string; card_sales: string; mobile_sales: string; bank_transfer_sales: string; credit_sales: string;
   } & RowDataPacket>>(
     `SELECT
        COALESCE(SUM(CASE WHEN sp.method = 'cash' THEN sp.amount ELSE 0 END), 0) AS cash_sales,
        COALESCE(SUM(CASE WHEN sp.method = 'card' THEN sp.amount ELSE 0 END), 0) AS card_sales,
        COALESCE(SUM(CASE WHEN sp.method = 'mpesa' THEN sp.amount ELSE 0 END), 0) AS mobile_sales,
-       COALESCE(SUM(CASE WHEN sp.method = 'bank_transfer' THEN sp.amount ELSE 0 END), 0) AS bank_transfer_sales
+       COALESCE(SUM(CASE WHEN sp.method = 'bank_transfer' THEN sp.amount ELSE 0 END), 0) AS bank_transfer_sales,
+       COALESCE(SUM(CASE WHEN sp.method = 'credit' THEN sp.amount ELSE 0 END), 0) AS credit_sales
      FROM sale_payments sp JOIN sales s ON s.id = sp.sale_id
      WHERE s.shift_id = ? AND s.status = 'completed' AND sp.status = 'completed'`,
     [shiftId],
@@ -1503,17 +1660,23 @@ export async function getShiftCloseSummary(user: OperationUser) {
     cashRefunds: refunds[0]?.refunds ?? "0.00",
     cashExpenses: expenses[0]?.amount ?? "0.00",
   });
-  return {
+  const summary = {
     totalSales: totals[0]?.total_sales ?? "0.00",
     cashSales: payments[0]?.cash_sales ?? "0.00",
     cardSales: payments[0]?.card_sales ?? "0.00",
     mobileMoneySales: payments[0]?.mobile_sales ?? "0.00",
-    bankTransferSales: payments[0]?.bank_transfer_sales ?? "0.00",
+    otherPaymentSales: new Decimal(payments[0]?.bank_transfer_sales ?? "0.00")
+      .plus(payments[0]?.credit_sales ?? "0.00").toDecimalPlaces(2).toFixed(2),
+    transactionCount: Number(totals[0]?.transaction_count ?? 0),
+  };
+  if (!canReviewShiftReconciliation(user)) return summary;
+  return {
+    ...summary,
+    openingCash: shifts[0].opening_cash,
     refunds: refunds[0]?.refunds ?? "0.00",
     cashIn: cashMovements[0]?.deposits ?? "0.00",
     cashOut: cashMovements[0]?.withdrawals ?? "0.00",
     cashExpenses: expenses[0]?.amount ?? "0.00",
-    transactionCount: Number(totals[0]?.transaction_count ?? 0),
     expectedCash: expected,
   };
 }
@@ -1568,13 +1731,41 @@ export async function closeShift(input: z.infer<typeof closeShiftSchema>, user: 
     const actual = new Decimal(input.actualCash);
     const variance = actual.minus(expected).toDecimalPlaces(2);
     await connection.execute(
-      "UPDATE cashier_shifts SET closing_expected = ?, closing_actual = ?, status = 'closed', closed_at = NOW() WHERE id = ?",
-      [expected, actual.toFixed(2), shift.id],
+      `UPDATE cashier_shifts
+       SET closing_expected = ?, closing_actual = ?, closing_notes = ?, closed_by = ?,
+           status = 'closed', closed_at = NOW()
+       WHERE id = ?`,
+      [expected, actual.toFixed(2), input.closingNotes || null, user.id, shift.id],
     );
     await writeAudit(connection, user.id, "shift.closed", "shift", shift.id, {
       expected, actual: actual.toFixed(2), variance: variance.toFixed(2),
+      closingNotes: input.closingNotes || null,
     });
+    if (!canReviewShiftReconciliation(user)) return { id: shift.id, message: "Shift closed successfully." };
     return { id: shift.id, expected, actual: actual.toFixed(2), variance: variance.toFixed(2) };
+  });
+}
+
+export async function saveShiftInvestigationNotes(
+  shiftId: number,
+  input: z.infer<typeof shiftInvestigationSchema>,
+  user: OperationUser,
+) {
+  if (!canReviewShiftReconciliation(user)) throw new HttpError(403, "Administrator access is required to review shift reconciliation.");
+  return withTransaction(async (connection) => {
+    const [shifts] = await connection.execute<Array<RowDataPacket & { id: number }>>(
+      "SELECT id FROM cashier_shifts WHERE id = ? AND branch_id = ? AND status = 'closed' FOR UPDATE",
+      [shiftId, user.branchId],
+    );
+    if (!shifts[0]) throw new HttpError(404, "Closed cashier shift not found.");
+    await connection.execute(
+      "UPDATE cashier_shifts SET investigation_notes = ?, reviewed_by = ?, reviewed_at = NOW() WHERE id = ?",
+      [input.investigationNotes, user.id, shiftId],
+    );
+    await writeAudit(connection, user.id, "shift.reconciliation_reviewed", "shift", shiftId, {
+      investigationNotes: input.investigationNotes,
+    });
+    return { id: shiftId, reviewedBy: user.id, investigationNotes: input.investigationNotes };
   });
 }
 

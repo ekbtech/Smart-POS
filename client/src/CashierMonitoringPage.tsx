@@ -3,6 +3,7 @@ import { Activity, CircleDollarSign, Clock3, Radio, Users } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, getErrorMessage, type User } from "./api";
+import { RecordModal } from "./RecordModal";
 
 type PaymentTotals = Record<"cash" | "mpesa" | "card" | "bank_transfer" | "credit", string>;
 type Cashier = {
@@ -31,7 +32,7 @@ type Cashier = {
   netSales: string;
   payments: PaymentTotals;
   expenses: string;
-  expectedCash: string;
+  expectedCash?: string;
   shiftDurationSeconds: number;
 };
 type MonitorResponse = {
@@ -284,13 +285,14 @@ export default function CashierMonitoringPage({ user }: { user: User }) {
         {!filteredCashiers.length && <div className="cashier-monitor-empty">{monitoring.isError ? "Cashier activity is unavailable." : "No cashiers match the selected filters."}</div>}
       </div>}
     </section>
-    {selectedCashier !== null && <div className="cashier-monitor-backdrop" role="presentation" onMouseDown={(event) => {
-      if (event.target === event.currentTarget) { setSelectedCashier(null); setSelectedSale(null); }
-    }}>
-      <section className="cashier-monitor-drawer" role="dialog" aria-modal="true" aria-label="Cashier shift details">
-        <div className="cashier-monitor-drawer-heading"><div><div className="eyebrow">CASHIER MONITORING</div>
-          <h2>{detail.data?.cashier.name ?? "Loading cashier…"}</h2></div>
-          <button type="button" className="small-action" onClick={() => { setSelectedCashier(null); setSelectedSale(null); }}>Close</button></div>
+    {selectedCashier !== null && <RecordModal
+      title={detail.data?.cashier.name ?? "Loading cashier details"}
+      className="cashier-monitor-modal"
+      onRequestClose={() => { setSelectedCashier(null); setSelectedSale(null); }}
+      actions={<button type="button" className="button button-light" onClick={() => { setSelectedCashier(null); setSelectedSale(null); }}>Close</button>}
+    >
+      <div className="cashier-monitor-detail-content">
+        <div className="eyebrow">CASHIER MONITORING</div>
         {detail.isError && <div role="alert" className="error-banner">{getErrorMessage(detail.error)}</div>}
         {detail.isPending ? <div className="loading-rows">Loading shift details…</div> : detail.data && <>
           <div className="cashier-detail-identity">
@@ -308,7 +310,7 @@ export default function CashierMonitoringPage({ user }: { user: User }) {
             <div><span>Discounts</span><strong>{money(detail.data.cashier.discounts)}</strong></div>
             <div><span>Refunds</span><strong>{money(detail.data.cashier.refunds)}</strong></div>
             <div><span>Net sales</span><strong>{money(detail.data.cashier.netSales)}</strong></div>
-            <div><span>Expected drawer cash</span><strong>{money(detail.data.cashier.expectedCash)}</strong></div>
+            {isAdmin && <div><span>Expected drawer cash</span><strong>{money(detail.data.cashier.expectedCash ?? "0")}</strong></div>}
             <div><span>Shift duration</span><strong>{duration(detail.data.cashier.shiftDurationSeconds)}</strong></div>
           </div>
           <section className="cashier-detail-section"><h3>Payment breakdown</h3>
@@ -337,14 +339,16 @@ export default function CashierMonitoringPage({ user }: { user: User }) {
             </div>) : <p className="cashier-monitor-empty">No cash movements recorded.</p>}
           </section>
         </>}
-      </section>
-    </div>}
-    {selectedSale !== null && <div className="cashier-monitor-backdrop cashier-receipt-backdrop" role="presentation" onMouseDown={(event) => {
-      if (event.target === event.currentTarget) setSelectedSale(null);
-    }}>
-      <section className="cashier-monitor-receipt" role="dialog" aria-modal="true" aria-label="Transaction receipt">
-        <div className="cashier-monitor-drawer-heading"><div><div className="eyebrow">TRANSACTION RECEIPT</div><h2>{receipt.data?.sale.receiptNumber ?? "Loading receipt…"}</h2></div>
-          <button type="button" className="small-action" onClick={() => setSelectedSale(null)}>Close</button></div>
+      </div>
+    </RecordModal>}
+    {selectedSale !== null && <RecordModal
+      title={receipt.data?.sale.receiptNumber ?? "Loading receipt"}
+      className="cashier-monitor-receipt-modal"
+      onRequestClose={() => setSelectedSale(null)}
+      actions={<button type="button" className="button button-light" onClick={() => setSelectedSale(null)}>Close</button>}
+    >
+      <div className="cashier-receipt-content">
+        <div className="eyebrow">TRANSACTION RECEIPT</div>
         {receipt.isError && <div role="alert" className="error-banner">{getErrorMessage(receipt.error)}</div>}
         {receipt.data && <>
           <p>{receipt.data.sale.cashier} · {receipt.data.sale.customer ?? "Walk-in"} · {dateTime(receipt.data.sale.createdAt)}</p>
@@ -356,7 +360,7 @@ export default function CashierMonitoringPage({ user }: { user: User }) {
           <div className="cashier-payment-breakdown">{receipt.data.payments.map((payment, index) =>
             <div key={`${payment.method}-${index}`}><span>{payment.method.replace("_", " ").toUpperCase()} · {payment.status.toUpperCase()}</span><strong>{money(payment.amount)}</strong></div>)}</div>
         </>}
-      </section>
-    </div>}
+      </div>
+    </RecordModal>}
   </section>;
 }

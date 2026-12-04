@@ -6,6 +6,7 @@ export type OfflineSalePayment = {
 
 export type OfflineSaleRecord = {
   offlineId: string;
+  customerId?: number | null;
   items: Array<{ productId: number; quantity: string }>;
   discount: string;
   payments: OfflineSalePayment[];
