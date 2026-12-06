@@ -831,7 +831,6 @@ a { color: inherit; text-decoration: none; }
 .pos-header-action, .pos-header-signout { flex: 0 0 auto; padding: 0 9px; }
 .pos-desktop .pos-dedicated-header { flex: 0 0 56px; }
 .pos-desktop .pos-statusbar { flex: 0 0 34px; }
-.is-pos .main-area { margin-left: 248px; }
 .is-pos .topbar { display: none; }
 
 @media (min-width: 1500px) {
@@ -2841,9 +2840,6 @@ button.inventory-metric:hover, button.inventory-metric.selected { border-color: 
 }
 
 @media (max-width: 790px) {
-  .app-frame {
-    flex-direction: column;
-  }
   .app-frame .sidebar {
     order: 0;
     flex: 0 0 0;

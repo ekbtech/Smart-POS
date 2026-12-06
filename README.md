@@ -85,6 +85,9 @@ All monetary values are stored as MySQL `DECIMAL`. The sale API computes prices 
 
 ## Project layout
 
+- `client/src/App.tsx` — application entry and route composition.
+- `client/src/modules/` — feature-owned React pages for dashboard, POS, products, inventory, purchasing, sales, reports, staff, customers, shifts, expenses, scanner, and settings.
+- `client/src/shared.tsx` — reusable UI and cross-feature helpers; API types/services and printer, offline, and loading utilities remain in their dedicated source files.
 - `client/` — React, Vite, Tailwind CSS, React Router, TanStack Query.
 - `server/` — Express API, validation, authentication, and MySQL services.
 - `server/migrations/` — versioned SQL migrations.

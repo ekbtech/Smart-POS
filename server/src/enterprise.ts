@@ -264,20 +264,6 @@ export async function listPriceHistory(input: z.infer<typeof priceHistorySchema>
   }));
 }
 
-export async function recordPriceChange(
-  connection: import("mysql2/promise").PoolConnection,
-  input: { productId: number; branchId: number; changedBy: number; previousBuying: string | null; newBuying: string | null; previousSelling: string | null; newSelling: string | null; reason: string },
-) {
-  await connection.execute(
-    `INSERT INTO product_price_history
-       (product_id, branch_id, changed_by, previous_buying_price, new_buying_price,
-        previous_selling_price, new_selling_price, reason)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    [input.productId, input.branchId, input.changedBy, input.previousBuying, input.newBuying,
-      input.previousSelling, input.newSelling, input.reason],
-  );
-}
-
 export async function listOfflineSync(user: AuthUser) {
   requireAdmin(user);
   const [rows] = await pool.execute<Array<RowDataPacket & {
