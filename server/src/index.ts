@@ -2045,7 +2045,8 @@ app.get("/api/dashboard/summary", authenticate, requireModule("dashboard"), asyn
          WHERE branch_id = ? AND status = 'completed'
            AND created_at >= DATE_SUB(CURDATE(), INTERVAL 6 DAY)
            AND created_at < DATE_ADD(CURDATE(), INTERVAL 1 DAY)
-         GROUP BY DATE(created_at) ORDER BY DATE(created_at)`,
+         GROUP BY DATE_FORMAT(created_at, '%Y-%m-%d')
+         ORDER BY DATE_FORMAT(created_at, '%Y-%m-%d')`,
         [branchId],
       ),
       query<Array<{ id: number; receipt_number: string; total: string; created_at: Date; cashier: string; status: string } & import("mysql2").RowDataPacket>>(
@@ -2136,7 +2137,7 @@ if (process.env.NODE_ENV === "production") {
 }
 
 app.use((_req, res) => res.status(404).json({ error: "Not found." }));
-app.use((error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+app.use((error: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
   if (error instanceof ZodError) {
     res.status(400).json({ error: "Invalid request.", issues: error.issues });
     return;
@@ -2145,7 +2146,7 @@ app.use((error: unknown, _req: express.Request, res: express.Response, _next: ex
     res.status(error.status).json({ error: error.message });
     return;
   }
-  console.error("Request failed", error);
+  console.error("Request failed", { method: req.method, path: req.path, error });
   res.status(500).json({ error: "The request could not be completed." });
 });
 
