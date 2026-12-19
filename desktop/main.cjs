@@ -123,7 +123,7 @@ async function createWindow() {
     await mainWindow.loadURL(url);
   }
   await watchPrinterChanges();
-  printerPoll = setInterval(() => void watchPrinterChanges(), 5_000);
+  printerPoll = setInterval(() => void watchPrinterChanges(), 10_000);
 }
 
 app.whenReady().then(async () => {

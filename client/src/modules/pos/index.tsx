@@ -684,7 +684,7 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
     setReceiptPrinterLoading(true);
     setReceiptPrinterError("");
     try {
-      const current = await discoverReceiptPrinterStatus();
+      const current = await discoverReceiptPrinterStatus({ includeQzDiscovery: !window.smartPosDesktop });
       const names = current.printers.map(({ name }) => name);
       setAvailableReceiptPrinters(names);
       setReceiptPrinterName(current.selectedPrinterName);
@@ -708,10 +708,8 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
       }
     };
     void refreshPrinterState();
-    const interval = window.setInterval(() => void refreshPrinterState(), 10_000);
     const stopListening = window.smartPosDesktop?.onPrintersChanged(() => void refreshPrinterState());
     return () => {
-      window.clearInterval(interval);
       stopListening?.();
     };
   }, []);
@@ -724,7 +722,7 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
     ].slice(0, 5));
     try {
       const { data: receipt } = await api.get<SaleReceipt>(`/pos/sales/${saleId}/receipt`);
-      const current = await discoverReceiptPrinterStatus();
+      const current = await discoverReceiptPrinterStatus({ includeQzDiscovery: !window.smartPosDesktop });
       const printer = current.selectedPrinterName;
       if (!printer) throw new Error("No receipt printer is available. Install a thermal printer queue or open Printer Management.");
       setReceiptPrinterName(printer);
@@ -1937,10 +1935,12 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
           </label>
           <div className="receipt-printer-connection" role="status">
             {receiptPrinterLoading
-              ? "Connecting to QZ Tray and checking installed printers…"
+              ? "Checking installed printers…"
               : availableReceiptPrinters.length
-                ? `QZ Tray connected · ${availableReceiptPrinters.length} printer(s) detected`
-                : "No printer list available. Make sure QZ Tray is installed and running."}
+                ? `${window.smartPosDesktop ? "System" : "QZ Tray"} printer list · ${availableReceiptPrinters.length} printer(s) detected`
+                : window.smartPosDesktop
+                  ? "No installed printer queue found. Verify the Windows driver."
+                  : "No printer list available. Make sure QZ Tray is installed and running."}
           </div>
           {receiptPrinterError && <div className="mpesa-modal-notice" role="alert">{receiptPrinterError}</div>}
           <div className="pos-confirm-actions">

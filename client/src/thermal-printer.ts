@@ -85,10 +85,6 @@ function configureSecurity(qz: QzTrayApi): void {
   securityConfigured = true;
 }
 
-export async function initializeReceiptPrinter(): Promise<void> {
-  await getConnectedQz();
-}
-
 async function getConnectedQz(): Promise<QzTrayApi> {
   if (typeof window === "undefined") throw new Error("Receipt printing is only available in the cashier browser.");
   if (!qzApiPromise) {
@@ -115,7 +111,7 @@ async function getConnectedQz(): Promise<QzTrayApi> {
   return qzConnectionPromise;
 }
 
-export async function discoverReceiptPrinters(): Promise<string[]> {
+async function discoverReceiptPrinters(): Promise<string[]> {
   const qz = await getConnectedQz();
   return qz.printers.find();
 }
@@ -159,20 +155,23 @@ async function getOsPrinters(): Promise<OsPrinter[]> {
   return window.smartPosDesktop.listPrinters();
 }
 
-export async function discoverReceiptPrinterStatus(): Promise<ReceiptPrinterDiscovery> {
-  const qz = await getConnectedQz();
-  const [qzPrinters, osPrinters] = await Promise.all([qz.printers.find(), getOsPrinters()]);
+export async function discoverReceiptPrinterStatus(
+  options: { includeQzDiscovery?: boolean } = {},
+): Promise<ReceiptPrinterDiscovery> {
+  const osPrinters = await getOsPrinters();
+  const qzPrinters = options.includeQzDiscovery ? await discoverReceiptPrinters() : [];
   const osByName = new Map(osPrinters.map((printer) => [printer.name, printer]));
   const osDefault = osPrinters.find((printer) => printer.isDefault)?.name;
   let defaultPrinterName = osDefault ?? "";
-  if (!osDefault && !window.smartPosDesktop) {
+  if (!osDefault && options.includeQzDiscovery) {
     try {
+      const qz = await getConnectedQz();
       defaultPrinterName = await qz.printers.getDefault();
     } catch {
       defaultPrinterName = "";
     }
   }
-  const printers = [...new Set(qzPrinters)].map((name): ReceiptPrinterInfo => {
+  const printers = [...new Set([...osPrinters.map(({ name }) => name), ...qzPrinters])].map((name): ReceiptPrinterInfo => {
     const osPrinter = osByName.get(name);
     const { label, isConnected } = osPrinter ? getPrinterStatus(osPrinter.status) : {
       label: "Available via QZ Tray",
@@ -188,6 +187,15 @@ export async function discoverReceiptPrinterStatus(): Promise<ReceiptPrinterDisc
   });
 
   const savedPrinterName = await getSavedReceiptPrinter();
+  if (savedPrinterName && !printers.some((printer) => printer.name === savedPrinterName)) {
+    printers.push({
+      name: savedPrinterName,
+      type: thermalPrinterName.test(savedPrinterName) ? "Thermal receipt printer" : "System printer",
+      status: options.includeQzDiscovery ? "Disconnected" : "Not checked",
+      isConnected: false,
+      isDefault: false,
+    });
+  }
   const selectedIsConnected = printers.some((printer) => printer.name === savedPrinterName && printer.isConnected);
   const thermalDefault = printers.find((printer) => printer.isDefault
     && printer.type === "Thermal receipt printer" && printer.isConnected);
