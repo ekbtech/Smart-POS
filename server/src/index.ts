@@ -1881,7 +1881,7 @@ app.get("/api/pos/sales/:id/receipt", authenticate, authenticatePos, requireModu
 app.get("/api/pos/printing/qz/certificate", authenticate, authenticatePos, requireModule("pos"), requireRoles("admin", "manager", "cashier"), (_req, res) => {
   const credentials = getQzSigningCredentials();
   if (!credentials) {
-    res.status(503).json({ error: "QZ Tray signing is not configured on the server." });
+    res.status(503).json({ error: "QZ Tray signing requires a valid, unexpired certificate and its matching private key." });
     return;
   }
   res.setHeader("Cache-Control", "no-store");
@@ -1896,7 +1896,7 @@ app.post("/api/pos/printing/qz/signature", authenticate, authenticatePos, requir
   }
   const credentials = getQzSigningCredentials();
   if (!credentials) {
-    res.status(503).json({ error: "QZ Tray signing is not configured on the server." });
+    res.status(503).json({ error: "QZ Tray signing requires a valid, unexpired certificate and its matching private key." });
     return;
   }
   try {

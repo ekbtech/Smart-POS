@@ -8,6 +8,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import type { ReactNode } from "react";
 import { z } from "zod";
 import { api, getErrorMessage, type User } from "./api";
+import { initializeReceiptPrinter } from "./thermal-printer";
 import { NavigationLoadingOverlay, PageLoadErrorBoundary, StationeryLoadingScreen } from "./StationeryLoadingScreen";
 import { AccessDeniedPage, canCreateManualPurchaseOrder } from "./shared";
 
@@ -698,6 +699,8 @@ function LoginPage({ onLogin }: { onLogin: (user: User) => void }) {
 function AppShell({ user }: { user: User }) {
   const location = useLocation();
   const query = useQueryClient();
+  const canUsePosPrinter = user.modules?.includes("pos") === true
+    && user.roles.some((role) => ["admin", "manager", "cashier"].includes(role));
   const [isCompactViewport, setIsCompactViewport] = useState(() => window.matchMedia("(max-width: 790px)").matches);
   const [desktopSidebarMode, setDesktopSidebarMode] = useState<"closed" | "expanded" | "collapsed">("closed");
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
@@ -705,6 +708,12 @@ function AppShell({ user }: { user: User }) {
     mutationFn: () => api.post("/auth/logout"),
     onSettled: () => { query.clear(); window.location.assign("/"); },
   });
+  useEffect(() => {
+    if (!canUsePosPrinter) return;
+    void initializeReceiptPrinter().catch((error: unknown) => {
+      console.error("QZ Tray initialization failed:", error);
+    });
+  }, [user.id, canUsePosPrinter]);
   useEffect(() => {
     const mediaQuery = window.matchMedia("(max-width: 790px)");
     const updateViewport = () => {

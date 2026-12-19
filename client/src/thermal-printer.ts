@@ -60,16 +60,33 @@ function configureSecurity(qz: QzTrayApi): void {
   if (securityConfigured) return;
   qz.security.setCertificatePromise((resolve, reject) => {
     void api.get<string>("/pos/printing/qz/certificate", { responseType: "text" })
-      .then(({ data }) => resolve(data))
+      .then(({ data }) => {
+        const certificate = data.trim();
+        if (!certificate.startsWith("-----BEGIN CERTIFICATE-----")
+          || !certificate.includes("-----END CERTIFICATE-----")) {
+          throw new Error("The QZ Tray signing certificate is missing or malformed. Check the server certificate configuration.");
+        }
+        resolve(certificate);
+      })
       .catch(reject);
-  });
+  }, { rejectOnFailure: true });
   qz.security.setSignatureAlgorithm("SHA512");
   qz.security.setSignaturePromise((request) => (resolve, reject) => {
     void api.post<{ signature: string }>("/pos/printing/qz/signature", { request })
-      .then(({ data }) => resolve(data.signature))
+      .then(({ data }) => {
+        const signature = data.signature.trim();
+        if (!signature || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(signature)) {
+          throw new Error("The QZ Tray signing service returned an invalid signature.");
+        }
+        resolve(signature);
+      })
       .catch(reject);
   });
   securityConfigured = true;
+}
+
+export async function initializeReceiptPrinter(): Promise<void> {
+  await getConnectedQz();
 }
 
 async function getConnectedQz(): Promise<QzTrayApi> {

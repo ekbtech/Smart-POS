@@ -3,6 +3,7 @@ declare module "qz-tray" {
     security: {
       setCertificatePromise(
         handler: (resolve: (certificate: string) => void, reject: (error: unknown) => void) => void,
+        options?: { rejectOnFailure?: boolean },
       ): void;
       setSignatureAlgorithm(algorithm: "SHA512"): void;
       setSignaturePromise(
