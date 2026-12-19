@@ -6,7 +6,12 @@ import { Link } from "react-router-dom";
 import axios from "axios";
 import type { KeyboardEvent } from "react";
 import { api, getErrorMessage, type Product, type User } from "../../api";
-import { discoverReceiptPrinters, print80mmReceipt, suggestReceiptPrinter, type SaleReceipt } from "../../thermal-printer";
+import {
+  discoverReceiptPrinterStatus,
+  print80mmReceipt,
+  saveReceiptPrinter,
+  type SaleReceipt,
+} from "../../thermal-printer";
 import { createUuid } from "../../uuid";
 import { listOfflineSales, removeOfflineSale, saveOfflineSale, updateOfflineSale, type OfflineSaleRecord } from "../../offline";
 import { SpreadsheetGrid } from "../../SpreadsheetGrid";
@@ -679,16 +684,37 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
     setReceiptPrinterLoading(true);
     setReceiptPrinterError("");
     try {
-      const printers = await discoverReceiptPrinters();
-      setAvailableReceiptPrinters(printers);
-      setReceiptPrinterDraft((current) =>
-        printers.includes(current) ? current : suggestReceiptPrinter(printers));
+      const current = await discoverReceiptPrinterStatus();
+      const names = current.printers.map(({ name }) => name);
+      setAvailableReceiptPrinters(names);
+      setReceiptPrinterName(current.selectedPrinterName);
+      setReceiptPrinterDraft(current.selectedPrinterName);
     } catch (error) {
       setReceiptPrinterError(getErrorMessage(error));
     } finally {
       setReceiptPrinterLoading(false);
     }
   };
+  useEffect(() => {
+    const refreshPrinterState = async () => {
+      try {
+        const current = await discoverReceiptPrinterStatus();
+        setAvailableReceiptPrinters(current.printers.map(({ name }) => name));
+        setReceiptPrinterName(current.selectedPrinterName);
+        setReceiptPrinterDraft(current.selectedPrinterName);
+        setReceiptPrinterError("");
+      } catch (error) {
+        setReceiptPrinterError(getErrorMessage(error));
+      }
+    };
+    void refreshPrinterState();
+    const interval = window.setInterval(() => void refreshPrinterState(), 10_000);
+    const stopListening = window.smartPosDesktop?.onPrintersChanged(() => void refreshPrinterState());
+    return () => {
+      window.clearInterval(interval);
+      stopListening?.();
+    };
+  }, []);
   async function runReceiptPrint(saleId: number, receiptNumber: string): Promise<void> {
     if (receiptPrintsInFlightRef.current.has(saleId) || receiptPrintsSentRef.current.has(saleId)) return;
     receiptPrintsInFlightRef.current.add(saleId);
@@ -698,15 +724,10 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
     ].slice(0, 5));
     try {
       const { data: receipt } = await api.get<SaleReceipt>(`/pos/sales/${saleId}/receipt`);
-      let printer = receiptPrinterName;
-      if (!printer) {
-        printer = suggestReceiptPrinter(await discoverReceiptPrinters());
-        if (!printer) {
-          throw new Error("No receipt printer is selected. Open Receipt Printer Settings and choose the installed 80mm printer.");
-        }
-        setReceiptPrinterName(printer);
-        window.localStorage.setItem("smartpos.receiptPrinter", printer);
-      }
+      const current = await discoverReceiptPrinterStatus();
+      const printer = current.selectedPrinterName;
+      if (!printer) throw new Error("No receipt printer is available. Install a thermal printer queue or open Printer Management.");
+      setReceiptPrinterName(printer);
       await print80mmReceipt(receipt, printer);
       receiptPrintsSentRef.current.add(saleId);
       setReceiptPrintJobs((jobs) => jobs.map((job) =>
@@ -1924,9 +1945,10 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
           {receiptPrinterError && <div className="mpesa-modal-notice" role="alert">{receiptPrinterError}</div>}
           <div className="pos-confirm-actions">
             <button type="button" className="confirm" disabled={!receiptPrinterDraft || receiptPrinterLoading} onClick={() => {
-              setReceiptPrinterName(receiptPrinterDraft);
-              window.localStorage.setItem("smartpos.receiptPrinter", receiptPrinterDraft);
-              setReceiptPrinterOpen(false);
+              void saveReceiptPrinter(receiptPrinterDraft).then(() => {
+                setReceiptPrinterName(receiptPrinterDraft);
+                setReceiptPrinterOpen(false);
+              }).catch((error: unknown) => setReceiptPrinterError(getErrorMessage(error)));
             }}>Save printer</button>
             <button type="button" className="cancel" disabled={receiptPrinterLoading} onClick={() => void refreshReceiptPrinters()}>
               {receiptPrinterLoading ? "Checking…" : "Refresh printers"}

@@ -32,10 +32,29 @@ export type SaleReceipt = {
   payments: Array<{ method: string; amount: string; status: string; reference: string | null }>;
 };
 
-const thermalPrinterName = /thermal|receipt|pos|80\s?mm/i;
+const thermalPrinterName = /thermal|receipt|pos|80\s?mm|xprinter|xp[-\s]?\d+|bixolon|epson\s?tm|star\s?tsp|citizen\s?ct|esc\/?pos/i;
 type QzTrayApi = typeof import("qz-tray").default;
 let qzApiPromise: Promise<QzTrayApi> | undefined;
+let qzConnectionPromise: Promise<QzTrayApi> | undefined;
 let securityConfigured = false;
+let qzConnectionClosed = false;
+let qzCloseCallbackConfigured = false;
+
+export type ReceiptPrinterInfo = {
+  name: string;
+  type: "Thermal receipt printer" | "System printer";
+  status: string;
+  isConnected: boolean;
+  isDefault: boolean;
+};
+
+export type ReceiptPrinterDiscovery = {
+  printers: ReceiptPrinterInfo[];
+  defaultPrinterName: string;
+  selectedPrinterName: string;
+};
+
+type OsPrinter = { name: string; status: number; isDefault: boolean };
 
 function configureSecurity(qz: QzTrayApi): void {
   if (securityConfigured) return;
@@ -63,8 +82,20 @@ async function getConnectedQz(): Promise<QzTrayApi> {
   }
   const qz = await qzApiPromise;
   configureSecurity(qz);
-  if (!qz.websocket.isActive()) await qz.websocket.connect({ retries: 2, delay: 1 });
-  return qz;
+  if (!qzCloseCallbackConfigured) {
+    qz.websocket.setClosedCallbacks(() => { qzConnectionClosed = true; });
+    qzCloseCallbackConfigured = true;
+  }
+  if (qz.websocket.isActive() && !qzConnectionClosed) return qz;
+  if (!qzConnectionPromise) {
+    qzConnectionPromise = qz.websocket.connect({ retries: 2, delay: 1 })
+      .then(() => {
+        qzConnectionClosed = false;
+        return qz;
+      })
+      .finally(() => { qzConnectionPromise = undefined; });
+  }
+  return qzConnectionPromise;
 }
 
 export async function discoverReceiptPrinters(): Promise<string[]> {
@@ -74,6 +105,86 @@ export async function discoverReceiptPrinters(): Promise<string[]> {
 
 export function suggestReceiptPrinter(printers: string[]): string {
   return printers.find((printer) => thermalPrinterName.test(printer)) ?? "";
+}
+
+function getLocalStoragePrinter(): string {
+  return typeof window === "undefined" ? "" : window.localStorage.getItem("smartpos.receiptPrinter")?.trim() ?? "";
+}
+
+export async function getSavedReceiptPrinter(): Promise<string> {
+  if (!window.smartPosDesktop) return getLocalStoragePrinter();
+  const { printerName } = await window.smartPosDesktop.getPrinterPreference();
+  if (printerName) return printerName;
+  const migratedPreference = getLocalStoragePrinter();
+  if (migratedPreference) await window.smartPosDesktop.setPrinterPreference(migratedPreference);
+  return migratedPreference;
+}
+
+export async function saveReceiptPrinter(printerName: string): Promise<void> {
+  const normalizedName = printerName.trim();
+  if (!normalizedName) throw new Error("Choose a printer before saving.");
+  if (window.smartPosDesktop) {
+    await window.smartPosDesktop.setPrinterPreference(normalizedName);
+  } else {
+    window.localStorage.setItem("smartpos.receiptPrinter", normalizedName);
+  }
+}
+
+function getPrinterStatus(status: number): { label: string; isConnected: boolean } {
+  const issueFlags = 1 | 2 | 8 | 16 | 64 | 128 | 4096 | 262144 | 1048576 | 4194304;
+  if (status === 0) return { label: "Ready", isConnected: true };
+  if (status & issueFlags) return { label: `Needs attention (${status})`, isConnected: false };
+  return { label: `Status ${status}`, isConnected: true };
+}
+
+async function getOsPrinters(): Promise<OsPrinter[]> {
+  if (!window.smartPosDesktop) return [];
+  return window.smartPosDesktop.listPrinters();
+}
+
+export async function discoverReceiptPrinterStatus(): Promise<ReceiptPrinterDiscovery> {
+  const qz = await getConnectedQz();
+  const [qzPrinters, osPrinters] = await Promise.all([qz.printers.find(), getOsPrinters()]);
+  const osByName = new Map(osPrinters.map((printer) => [printer.name, printer]));
+  const osDefault = osPrinters.find((printer) => printer.isDefault)?.name;
+  let defaultPrinterName = osDefault ?? "";
+  if (!osDefault && !window.smartPosDesktop) {
+    try {
+      defaultPrinterName = await qz.printers.getDefault();
+    } catch {
+      defaultPrinterName = "";
+    }
+  }
+  const printers = [...new Set(qzPrinters)].map((name): ReceiptPrinterInfo => {
+    const osPrinter = osByName.get(name);
+    const { label, isConnected } = osPrinter ? getPrinterStatus(osPrinter.status) : {
+      label: "Available via QZ Tray",
+      isConnected: true,
+    };
+    return {
+      name,
+      type: thermalPrinterName.test(name) ? "Thermal receipt printer" : "System printer",
+      status: label,
+      isConnected,
+      isDefault: name === defaultPrinterName || Boolean(osPrinter?.isDefault),
+    };
+  });
+
+  const savedPrinterName = await getSavedReceiptPrinter();
+  const selectedIsConnected = printers.some((printer) => printer.name === savedPrinterName && printer.isConnected);
+  const thermalDefault = printers.find((printer) => printer.isDefault
+    && printer.type === "Thermal receipt printer" && printer.isConnected);
+  const availableThermal = printers.find((printer) => printer.type === "Thermal receipt printer" && printer.isConnected);
+  const availableDefault = printers.find((printer) => printer.isDefault && printer.isConnected);
+  const selectedPrinterName = selectedIsConnected
+    ? savedPrinterName
+    : thermalDefault?.name ?? availableThermal?.name ?? availableDefault?.name ?? printers.find((printer) => printer.isConnected)?.name ?? savedPrinterName;
+
+  if (selectedPrinterName && selectedPrinterName !== savedPrinterName
+    && printers.some((printer) => printer.name === selectedPrinterName && printer.isConnected)) {
+    await saveReceiptPrinter(selectedPrinterName);
+  }
+  return { printers, defaultPrinterName, selectedPrinterName };
 }
 
 function escapeHtml(value: string): string {
@@ -185,4 +296,28 @@ export async function print80mmReceipt(receipt: SaleReceipt, printerName: string
     data: build80mmReceiptHtml(receipt),
     options: { pageWidth: 80 / 25.4 },
   }]);
+}
+
+export async function testReceiptPrinter(printerName: string): Promise<void> {
+  const now = new Date().toISOString();
+  await print80mmReceipt({
+    sale: {
+      id: 0,
+      receiptNumber: "PRINTER-TEST",
+      subtotal: "1.00",
+      discount: "0.00",
+      tax: "0.00",
+      total: "1.00",
+      status: "completed",
+      createdAt: now,
+      cashier: "Smart POS",
+      customer: null,
+      branch: "Printer configuration",
+      cashReceived: "1.00",
+      changeDue: "0.00",
+    },
+    business: { name: "Smart POS printer test", phone: "", address: "80mm receipt test", logoUrl: null },
+    items: [{ id: 0, sku: "TEST", name: "Printer test page", quantity: "1", unitPrice: "1.00", lineTotal: "1.00" }],
+    payments: [{ method: "test", amount: "1.00", status: "completed", reference: null }],
+  }, printerName);
 }

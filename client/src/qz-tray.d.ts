@@ -12,9 +12,11 @@ declare module "qz-tray" {
     websocket: {
       isActive(): boolean;
       connect(options?: { retries?: number; delay?: number }): Promise<void>;
+      setClosedCallbacks(callbacks: (() => void) | Array<() => void>): void;
     };
     printers: {
       find(): Promise<string[]>;
+      getDefault(): Promise<string>;
     };
     configs: {
       create(printer: string, options: {
@@ -39,3 +41,13 @@ declare module "qz-tray" {
 }
 
 declare module "qz-tray";
+
+interface Window {
+  smartPosDesktop?: {
+    isDesktop: true;
+    listPrinters(): Promise<Array<{ name: string; status: number; isDefault: boolean }>>;
+    getPrinterPreference(): Promise<{ printerName: string }>;
+    setPrinterPreference(printerName: string): Promise<{ printerName: string }>;
+    onPrintersChanged(callback: (printers: Array<{ name: string; status: number; isDefault: boolean }>) => void): () => void;
+  };
+}

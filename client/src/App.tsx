@@ -35,6 +35,7 @@ const NotificationsPage = lazy(() => import("./modules/settings").then(({ Notifi
 const OfflineSyncPage = lazy(() => import("./modules/settings").then(({ OfflineSyncPage }) => ({ default: OfflineSyncPage })));
 const PriceHistoryPage = lazy(() => import("./modules/settings").then(({ PriceHistoryPage }) => ({ default: PriceHistoryPage })));
 const RecycleBinPage = lazy(() => import("./modules/settings").then(({ RecycleBinPage }) => ({ default: RecycleBinPage })));
+const PrinterManagementPage = lazy(() => import("./modules/settings/PrinterManagementPage").then(({ PrinterManagementPage }) => ({ default: PrinterManagementPage })));
 const CashierMonitoringPage = lazy(() => import("./CashierMonitoringPage"));
 
 function PermissionRoute({ module, user, children }: { module: string; user: User; children: ReactNode }) {
@@ -58,10 +59,13 @@ const settingsSections = [
   { module: "price_history", path: "/settings/price-history", label: "Price History" },
   { module: "backups", path: "/settings/backups", label: "Backups" },
   { module: "sync_monitor", path: "/settings/offline-sync", label: "Offline Sync" },
+  { module: "printer_settings", path: "/settings/printers", label: "Printers" },
   { module: "recycle_bin", path: "/settings/recycle-bin", label: "Recycle Bin" },
 ] as const;
 
 function canAccessSettingsSection(user: User, module: string): boolean {
+  if (module === "printer_settings") return user.modules?.includes("pos") === true
+    && user.roles.some((role) => ["admin", "manager", "cashier"].includes(role));
   if (module === "recycle_bin") return user.roles.includes("admin");
   if (module === "branches") return user.roles.includes("admin") && user.modules?.includes("branches") === true;
   return user.modules?.includes(module) === true
@@ -434,6 +438,9 @@ function AuthenticatedApp() {
               <Route path="price-history" element={<PermissionRoute module="price_history" user={me.data}><PriceHistoryPage /></PermissionRoute>} />
               <Route path="backups" element={<PermissionRoute module="backups" user={me.data}><BackupsPage /></PermissionRoute>} />
               <Route path="offline-sync" element={<PermissionRoute module="sync_monitor" user={me.data}><OfflineSyncPage /></PermissionRoute>} />
+              <Route path="printers" element={canAccessSettingsSection(me.data, "printer_settings")
+                ? <PrinterManagementPage />
+                : <AccessDeniedPage />} />
               <Route path="recycle-bin" element={<AdminRoleRoute user={me.data}><RecycleBinPage /></AdminRoleRoute>} />
               <Route path="branches" element={<PermissionRoute module="branches" user={me.data}><AdminRoleRoute user={me.data}><BranchesPage /></AdminRoleRoute></PermissionRoute>} />
             </Route>

@@ -45,6 +45,14 @@ Set up every cashier computer:
 
 The POS server exposes the certificate and an RSA-SHA512 signing operation only to an authenticated POS session. QZ Tray must be installed and running on each cashier computer; the hosted API cannot directly access a remote cashier's USB printer. Without the trusted signing configuration, printing fails visibly and remains retryable rather than falling back to browser printing. A successful QZ response means the job was handed to the local print service; verify the physical printer, paper size, and test receipt before cashier use. Transaction History retains its separate manual browser-print option.
 
+### Windows desktop app and printer management
+
+The Electron shell adds local Windows printer-queue discovery and stores the selected queue in the user's Smart POS application data. The POS checks queues at startup and every 10 seconds while open, and follows OS printer changes without restarting. Under **Settings → Printers**, select the queue, view status, and send an 80mm test receipt. USB and COM-port details belong to the installed printer driver: Smart POS discovers OS printer queues and does not mistake every USB printer for a serial device.
+
+For local development, run `npm run dev:desktop`. To build the Windows installer, first configure the production API URL in the root `.env` as `VITE_API_BASE_URL=https://your-api-host/api`, then run `npm run desktop:dist`. The API deployment's `CLIENT_ORIGIN` must include `smartpos://app` as well as any browser frontend origin, separated by commas, so credentialed desktop requests are allowed. The desktop uses a secure custom application origin; do not allow wildcard CORS origins or the opaque `null` origin.
+
+Install QZ Tray and the printer's Windows driver on each cashier computer. Silent receipt printing still requires a production QZ-trusted certificate and the matching signing key on the API. The Electron shell does not bypass QZ Tray's certificate checks or its trust prompts. A successful test-print request confirms job submission only; confirm that the receipt physically prints.
+
 ### Android phone barcode scanner
 
 From POS, select **Phone scanner**; from an Add Product form, select **Connect Phone Scanner**. Each flow creates a one-time QR code. On Android Chrome, scan it to open `/mobile-scanner`, grant camera access, and use the rear camera (EAN-13, EAN-8, UPC-A, UPC-E, and Code 128). Manual barcode entry, connection status, reconnect, and disconnect controls are available on the phone. The laptop also shows whether the phone is connected and can revoke its pairing.

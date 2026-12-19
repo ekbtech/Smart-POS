@@ -2343,7 +2343,8 @@ button.inventory-metric:hover, button.inventory-metric.selected { border-color: 
   font-weight: 700;
 }
 .enterprise-form input,
-.enterprise-form textarea {
+.enterprise-form textarea,
+.printer-management-form select {
   width: 100%;
   min-width: 0;
   border: 1px solid #dfe6e0;
@@ -3032,6 +3033,9 @@ button.inventory-metric:hover, button.inventory-metric.selected { border-color: 
   color: #637168;
   font-size: 11px;
 }
+.printer-management-form { display: grid; max-width: 520px; gap: 8px; padding: 8px 0 16px; }
+.printer-management-form label { display: grid; gap: 6px; color: #68756c; font-size: 10px; font-weight: 700; }
+.printer-management-form select { width: 100%; }
 .cashier-payment-breakdown strong, .cashier-activity-row strong { color: #26372d; white-space: nowrap; }
 .cashier-detail-section .product-table { min-width: 760px; }
 .cashier-detail-section .small-action { display: grid; gap: 3px; text-align: left; }
