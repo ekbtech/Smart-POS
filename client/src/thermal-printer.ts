@@ -54,6 +54,56 @@ export type ReceiptPrinterDiscovery = {
   selectedPrinterName: string;
 };
 
+export type ReceiptPrinterSettings = {
+  printerName: string;
+  paperWidthMm: 58 | 80;
+  automaticDetection: boolean;
+  automaticReceiptPrinting: boolean;
+};
+
+export type WindowsUsbPrinterDevice = {
+  name: string;
+  deviceId: string;
+  class: string;
+  status: string;
+  manufacturer: string;
+  hardwareIds: string[];
+  problemCode: number | null;
+};
+
+export type WindowsPrinterQueue = {
+  name: string;
+  driverName: string;
+  portName: string;
+  printerStatus: number | null;
+  workOffline: boolean;
+};
+
+export type WindowsPrinterDriver = {
+  name: string;
+  driverPath: string;
+  platform: string;
+  version: number | null;
+};
+
+export type WindowsPrinterInventory = {
+  devices: WindowsUsbPrinterDevice[];
+  queues: WindowsPrinterQueue[];
+  drivers: WindowsPrinterDriver[];
+};
+
+export type WindowsPrinterChangeSnapshot = {
+  printers: OsPrinter[];
+  inventory: WindowsPrinterInventory;
+};
+
+const defaultPrinterSettings: ReceiptPrinterSettings = {
+  printerName: "",
+  paperWidthMm: 80,
+  automaticDetection: true,
+  automaticReceiptPrinting: true,
+};
+
 type OsPrinter = { name: string; status: number; isDefault: boolean };
 
 function configureSecurity(qz: QzTrayApi): void {
@@ -124,23 +174,48 @@ function getLocalStoragePrinter(): string {
   return typeof window === "undefined" ? "" : window.localStorage.getItem("smartpos.receiptPrinter")?.trim() ?? "";
 }
 
+export async function getReceiptPrinterSettings(): Promise<ReceiptPrinterSettings> {
+  if (typeof window === "undefined") return { ...defaultPrinterSettings };
+  if (window.smartPosDesktop) return window.smartPosDesktop.getPrinterSettings();
+  const stored = window.localStorage.getItem("smartpos.printerSettings");
+  if (!stored) return { ...defaultPrinterSettings, printerName: getLocalStoragePrinter() };
+  const parsed: unknown = JSON.parse(stored);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Saved printer settings are invalid. Reconfigure the receipt printer in Settings.");
+  }
+  const value = parsed as Partial<ReceiptPrinterSettings>;
+  return {
+    printerName: typeof value.printerName === "string" ? value.printerName.trim() : getLocalStoragePrinter(),
+    paperWidthMm: value.paperWidthMm === 58 ? 58 : 80,
+    automaticDetection: value.automaticDetection !== false,
+    automaticReceiptPrinting: value.automaticReceiptPrinting !== false,
+  };
+}
+
+export async function saveReceiptPrinterSettings(settings: ReceiptPrinterSettings): Promise<void> {
+  if (window.smartPosDesktop) {
+    await window.smartPosDesktop.setPrinterSettings(settings);
+    return;
+  }
+  window.localStorage.setItem("smartpos.printerSettings", JSON.stringify(settings));
+  if (settings.printerName) window.localStorage.setItem("smartpos.receiptPrinter", settings.printerName);
+}
+
 export async function getSavedReceiptPrinter(): Promise<string> {
-  if (!window.smartPosDesktop) return getLocalStoragePrinter();
-  const { printerName } = await window.smartPosDesktop.getPrinterPreference();
+  const { printerName } = await getReceiptPrinterSettings();
   if (printerName) return printerName;
   const migratedPreference = getLocalStoragePrinter();
-  if (migratedPreference) await window.smartPosDesktop.setPrinterPreference(migratedPreference);
+  if (migratedPreference && window.smartPosDesktop) {
+    await window.smartPosDesktop.setPrinterPreference(migratedPreference);
+  }
   return migratedPreference;
 }
 
 export async function saveReceiptPrinter(printerName: string): Promise<void> {
   const normalizedName = printerName.trim();
   if (!normalizedName) throw new Error("Choose a printer before saving.");
-  if (window.smartPosDesktop) {
-    await window.smartPosDesktop.setPrinterPreference(normalizedName);
-  } else {
-    window.localStorage.setItem("smartpos.receiptPrinter", normalizedName);
-  }
+  const settings = await getReceiptPrinterSettings();
+  await saveReceiptPrinterSettings({ ...settings, printerName: normalizedName });
 }
 
 function getPrinterStatus(status: number): { label: string; isConnected: boolean } {
@@ -201,9 +276,12 @@ export async function discoverReceiptPrinterStatus(
     && printer.type === "Thermal receipt printer" && printer.isConnected);
   const availableThermal = printers.find((printer) => printer.type === "Thermal receipt printer" && printer.isConnected);
   const availableDefault = printers.find((printer) => printer.isDefault && printer.isConnected);
+  const settings = await getReceiptPrinterSettings();
+  const detectedPrinterName = thermalDefault?.name ?? availableThermal?.name ?? availableDefault?.name
+    ?? printers.find((printer) => printer.isConnected)?.name ?? savedPrinterName;
   const selectedPrinterName = selectedIsConnected
     ? savedPrinterName
-    : thermalDefault?.name ?? availableThermal?.name ?? availableDefault?.name ?? printers.find((printer) => printer.isConnected)?.name ?? savedPrinterName;
+    : settings.automaticDetection ? detectedPrinterName : savedPrinterName;
 
   if (selectedPrinterName && selectedPrinterName !== savedPrinterName
     && printers.some((printer) => printer.name === selectedPrinterName && printer.isConnected)) {
@@ -228,7 +306,7 @@ const receiptMoney = (value: string | number) => new Intl.NumberFormat("en-KE", 
   maximumFractionDigits: 2,
 }).format(Number(value));
 
-export function build80mmReceiptHtml(receipt: SaleReceipt): string {
+export function build80mmReceiptHtml(receipt: SaleReceipt, paperWidthMm: 58 | 80 = 80): string {
   const completedPayments = receipt.payments.filter((payment) => payment.status === "completed");
   const amountPaid = completedPayments.reduce((total, payment) => total + Number(payment.amount), 0);
   const change = Number(receipt.sale.changeDue);
@@ -254,11 +332,11 @@ export function build80mmReceiptHtml(receipt: SaleReceipt): string {
 
   return `<!doctype html>
 <html><head><meta charset="utf-8"><style>
-@page { size: 80mm auto; margin: 0; }
+@page { size: ${paperWidthMm}mm auto; margin: 0; }
 * { box-sizing: border-box; }
-html, body { width: 80mm; margin: 0; padding: 0; color: #000; background: #fff; }
+html, body { width: ${paperWidthMm}mm; margin: 0; padding: 0; color: #000; background: #fff; }
 body { font: 10px Arial, sans-serif; }
-main { width: 74mm; margin: 0 auto; padding: 3mm 0 4mm; }
+main { width: ${paperWidthMm - 6}mm; margin: 0 auto; padding: 3mm 0 4mm; }
 header { text-align: center; padding-bottom: 3mm; border-bottom: 1px dashed #000; }
 .logo { display: block; max-width: 24mm; max-height: 16mm; object-fit: contain; margin: 0 auto 2mm; }
 h1 { margin: 0 0 1mm; font-size: 15px; }
@@ -307,6 +385,7 @@ export async function print80mmReceipt(receipt: SaleReceipt, printerName: string
   if (!printer || !printers.includes(printer)) {
     throw new Error("The selected receipt printer is unavailable. Check its connection or select another printer in Receipt Printer Settings.");
   }
+  const { paperWidthMm } = await getReceiptPrinterSettings();
   const config = qz.configs.create(printer, {
     margins: 0,
     orientation: "portrait",
@@ -318,8 +397,8 @@ export async function print80mmReceipt(receipt: SaleReceipt, printerName: string
     type: "pixel",
     format: "html",
     flavor: "plain",
-    data: build80mmReceiptHtml(receipt),
-    options: { pageWidth: 80 / 25.4 },
+    data: build80mmReceiptHtml(receipt, paperWidthMm),
+    options: { pageWidth: paperWidthMm / 25.4 },
   }]);
 }
 

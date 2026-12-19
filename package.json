@@ -13,7 +13,7 @@
     "build": "npm run build --workspace server && npm run build --workspace client",
     "desktop:dist": "npm run build --workspace client && npm run dist --workspace desktop",
     "start": "npm run start --workspace server",
-    "test": "npm test --workspace server",
+    "test": "node --test desktop/printer-management.test.cjs && npm test --workspace server",
     "db:migrate": "npm run db:migrate --workspace server",
     "db:seed": "npm run db:seed --workspace server"
   },

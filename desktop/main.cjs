@@ -1,7 +1,17 @@
-const { app, BrowserWindow, ipcMain, net, protocol } = require("electron");
-const { readFile, stat, writeFile } = require("node:fs/promises");
+const { app, BrowserWindow, dialog, ipcMain, net, protocol, shell } = require("electron");
+const { readFile, stat, unlink, writeFile } = require("node:fs/promises");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
+const {
+  DEFAULT_PRINTER_SETTINGS,
+  DRIVER_DOWNLOAD_REFERER,
+  MAX_DRIVER_PACKAGE_BYTES,
+  normalizePrinterSettings,
+  queryWindowsPrinterInventory,
+  runVerifiedXpA160hInstaller,
+  storeAndVerifyXpA160hDriver,
+  XP_A160H_DRIVER_URL,
+} = require("./printer-management.cjs");
 
 protocol.registerSchemesAsPrivileged([{
   scheme: "smartpos",
@@ -15,6 +25,10 @@ const clientDistPath = app.isPackaged
 let mainWindow;
 let printerPoll;
 let lastPrinterSnapshot = "";
+let printerWatchPromise;
+let inventoryQueryPromise;
+let lastInventoryCheck = 0;
+let cachedPrinterInventory = { devices: [], queues: [], drivers: [] };
 
 function assertTrustedRenderer(event) {
   const rawUrl = event.senderFrame?.url;
@@ -34,9 +48,9 @@ function assertTrustedRenderer(event) {
 async function getPreferences() {
   try {
     const stored = JSON.parse(await readFile(preferenceFile(), "utf8"));
-    return { printerName: typeof stored.printerName === "string" ? stored.printerName : "" };
+    return normalizePrinterSettings(stored);
   } catch (error) {
-    if (error.code === "ENOENT") return { printerName: "" };
+    if (error.code === "ENOENT") return { ...DEFAULT_PRINTER_SETTINGS };
     throw error;
   }
 }
@@ -44,6 +58,42 @@ async function getPreferences() {
 async function listPrinters() {
   if (!mainWindow || mainWindow.isDestroyed()) return [];
   return mainWindow.webContents.getPrintersAsync();
+}
+
+function getWindowsPrinterInventory() {
+  if (!inventoryQueryPromise) {
+    inventoryQueryPromise = queryWindowsPrinterInventory().finally(() => { inventoryQueryPromise = undefined; });
+  }
+  return inventoryQueryPromise;
+}
+
+async function downloadXpA160hPackage() {
+  const response = await net.fetch(XP_A160H_DRIVER_URL, {
+    headers: { Referer: DRIVER_DOWNLOAD_REFERER },
+  });
+  if (!response.ok) {
+    throw new Error(`The official Xprinter driver download failed with HTTP ${response.status}.`);
+  }
+  const responseUrl = new URL(response.url || XP_A160H_DRIVER_URL);
+  if (responseUrl.protocol !== "https:" || responseUrl.hostname !== "v4.cecdn.yun300.cn") {
+    throw new Error("The Xprinter driver download redirected to an unapproved host.");
+  }
+  const contentLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(contentLength) && contentLength > MAX_DRIVER_PACKAGE_BYTES) {
+    throw new Error("The Xprinter driver package exceeds the allowed download size.");
+  }
+  if (!response.body) throw new Error("The official Xprinter driver download returned no file data.");
+  const chunks = [];
+  let totalBytes = 0;
+  for await (const chunk of response.body) {
+    const bytes = Buffer.from(chunk);
+    totalBytes += bytes.length;
+    if (totalBytes > MAX_DRIVER_PACKAGE_BYTES) {
+      throw new Error("The Xprinter driver package exceeds the allowed download size.");
+    }
+    chunks.push(bytes);
+  }
+  return Buffer.concat(chunks, totalBytes);
 }
 
 ipcMain.handle("smartpos:printers:list", async (event) => {
@@ -61,23 +111,118 @@ ipcMain.handle("smartpos:printers:set-preference", async (event, printerName) =>
   if (typeof printerName !== "string" || printerName.trim().length === 0 || printerName.trim().length > 256) {
     throw new Error("Choose a printer before saving.");
   }
-  const preferences = { printerName: printerName.trim() };
+  const preferences = { ...(await getPreferences()), printerName: printerName.trim() };
   await writeFile(preferenceFile(), JSON.stringify(preferences, null, 2), { encoding: "utf8", mode: 0o600 });
   return preferences;
 });
 
+ipcMain.handle("smartpos:printers:get-settings", async (event) => {
+  assertTrustedRenderer(event);
+  return getPreferences();
+});
+
+ipcMain.handle("smartpos:printers:set-settings", async (event, settings) => {
+  assertTrustedRenderer(event);
+  if (!settings || typeof settings !== "object" || Array.isArray(settings)
+    || (settings.printerName !== undefined
+      && (typeof settings.printerName !== "string" || settings.printerName.trim().length > 256))
+    || (settings.paperWidthMm !== undefined && ![58, 80].includes(settings.paperWidthMm))
+    || (settings.automaticDetection !== undefined && typeof settings.automaticDetection !== "boolean")
+    || (settings.automaticReceiptPrinting !== undefined && typeof settings.automaticReceiptPrinting !== "boolean")) {
+    throw new Error("Printer settings are invalid.");
+  }
+  const preferences = normalizePrinterSettings({ ...(await getPreferences()), ...settings });
+  await writeFile(preferenceFile(), JSON.stringify(preferences, null, 2), { encoding: "utf8", mode: 0o600 });
+  return preferences;
+});
+
+ipcMain.handle("smartpos:printers:get-inventory", async (event) => {
+  assertTrustedRenderer(event);
+  return getWindowsPrinterInventory();
+});
+
+ipcMain.handle("smartpos:printers:open-xprinter-support", async (event) => {
+  assertTrustedRenderer(event);
+  await shell.openExternal("https://www.xprinter.net/companyfile/11/");
+});
+
+ipcMain.handle("smartpos:printers:install-xp-a160h-driver", async (event) => {
+  assertTrustedRenderer(event);
+  if (process.platform !== "win32") throw new Error("The XP-A160H driver installer is only available on Windows.");
+  const inventory = await getWindowsPrinterInventory();
+  const devices = inventory.devices.filter((device) => /xprinter/i.test(device.name));
+  if (devices.length !== 1) {
+    throw new Error(devices.length
+      ? "Multiple Xprinter USB devices are connected. Leave only the XP-A160H connected, then refresh detection."
+      : "Connect the Xprinter USB printer before requesting its driver.");
+  }
+  if (inventory.drivers.some((driver) => /xprinter|xp-a160h/i.test(driver.name))) {
+    throw new Error("An Xprinter print driver is already installed. No duplicate driver was downloaded or run.");
+  }
+  const device = devices[0];
+  const response = await dialog.showMessageBox(mainWindow, {
+    type: "warning",
+    title: "Verify the Xprinter model",
+    message: "Only continue if the physical printer label reads XP-A160H.",
+    detail: `Windows detected ${device.name} with hardware ID ${device.hardwareIds.join(", ") || device.deviceId}. This generic USB identifier does not prove the model. The official Xprinter 80mm driver listing includes A160H; confirm the label before downloading it. The package will be hash-checked and signature-checked, then Windows will request administrator approval.`,
+    buttons: ["Cancel", "Confirm model and install"],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  });
+  if (response.response !== 1) return { status: "cancelled" };
+
+  let installerPath = "";
+  try {
+    const packageBytes = await downloadXpA160hPackage();
+    installerPath = await storeAndVerifyXpA160hDriver(app.getPath("temp"), packageBytes);
+    await runVerifiedXpA160hInstaller(installerPath);
+  } finally {
+    if (installerPath) {
+      try {
+        await unlink(installerPath);
+      } catch (error) {
+        if (error.code !== "ENOENT") {
+          console.error("Could not remove the temporary verified Xprinter installer:", error);
+        }
+      }
+    }
+  }
+
+  const updatedInventory = await getWindowsPrinterInventory();
+  const installedDriver = updatedInventory.drivers.find((driver) => /xprinter|xp-a160h/i.test(driver.name));
+  if (!installedDriver) {
+    throw new Error("The installer exited successfully, but Windows does not report an installed Xprinter print driver. Verify the driver in Windows printer settings.");
+  }
+  const printers = await listPrinters();
+  mainWindow.webContents.send("smartpos:printers:changed", { printers, inventory: updatedInventory });
+  return { status: "installed", driverName: installedDriver.name };
+});
+
 async function watchPrinterChanges() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  try {
+  if (printerWatchPromise) return printerWatchPromise;
+  printerWatchPromise = (async () => {
     const printers = await listPrinters();
-    const snapshot = JSON.stringify(printers.map(({ name, status, isDefault }) => ({ name, status, isDefault })));
+    const preferences = await getPreferences();
+    if (preferences.automaticDetection && Date.now() - lastInventoryCheck >= 30_000) {
+      lastInventoryCheck = Date.now();
+      cachedPrinterInventory = await getWindowsPrinterInventory();
+    } else if (!preferences.automaticDetection) {
+      cachedPrinterInventory = { devices: [], queues: [], drivers: [] };
+    }
+    const snapshot = JSON.stringify({
+      printers: printers.map(({ name, status, isDefault }) => ({ name, status, isDefault })),
+      inventory: cachedPrinterInventory,
+    });
     if (lastPrinterSnapshot && snapshot !== lastPrinterSnapshot) {
-      mainWindow.webContents.send("smartpos:printers:changed", printers);
+      mainWindow.webContents.send("smartpos:printers:changed", { printers, inventory: cachedPrinterInventory });
     }
     lastPrinterSnapshot = snapshot;
-  } catch (error) {
+  })().catch((error) => {
     console.error("Could not monitor installed printers:", error);
-  }
+  }).finally(() => { printerWatchPromise = undefined; });
+  return printerWatchPromise;
 }
 
 async function waitForDevelopmentServer(url) {
@@ -123,7 +268,7 @@ async function createWindow() {
     await mainWindow.loadURL(url);
   }
   await watchPrinterChanges();
-  printerPoll = setInterval(() => void watchPrinterChanges(), 10_000);
+  if (!printerPoll) printerPoll = setInterval(() => void watchPrinterChanges(), 10_000);
 }
 
 app.whenReady().then(async () => {
@@ -157,5 +302,6 @@ app.on("activate", () => {
 
 app.on("window-all-closed", () => {
   if (printerPoll) clearInterval(printerPoll);
+  printerPoll = undefined;
   if (process.platform !== "darwin") app.quit();
 });

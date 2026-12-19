@@ -1,0 +1,277 @@
+const { execFile } = require("node:child_process");
+const { createHash, randomUUID } = require("node:crypto");
+const { unlink, writeFile } = require("node:fs/promises");
+const path = require("node:path");
+
+const DEFAULT_PRINTER_SETTINGS = Object.freeze({
+  printerName: "",
+  paperWidthMm: 80,
+  automaticDetection: true,
+  automaticReceiptPrinting: true,
+});
+
+const XP_A160H_DRIVER_URL = "https://v4.cecdn.yun300.cn/100001_2103235147/%E8%8A%AF%E7%83%A880%E7%B3%BB%E5%88%97%E9%A9%B1%E5%8A%A8%E7%B2%BE%E7%AE%80%E7%89%88V2.1R.exe";
+const XP_A160H_DRIVER_SHA256 = "14172A96C50F908BF337AD14D7A4F4B3C5B2760354B0DBCBBC8E77658D807C7D";
+const XP_A160H_DRIVER_SIGNER = "F71AB104E46AC2FC41592EE9B944587057BD2F3C";
+const MAX_DRIVER_PACKAGE_BYTES = 10 * 1024 * 1024;
+const DRIVER_DOWNLOAD_REFERER = "https://www.xprinter.net/companyfile/11/";
+
+const WINDOWS_INVENTORY_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
+$devices = @(
+  Get-CimInstance -ClassName Win32_PnPEntity -Filter "PNPDeviceID LIKE 'USB%'" -Property Name,Manufacturer,PNPDeviceID,HardwareID,Status,ConfigManagerErrorCode -ErrorAction Stop |
+    Where-Object {
+      $_.PNPDeviceID -match '^(USB|USBPRINT)\\' -and
+      $_.Name -match '(?i)xprinter|printer|thermal|esc.?pos' -and
+      $_.Name -notmatch '(?i)^No Printer Attached$'
+    } |
+    ForEach-Object {
+      [pscustomobject]@{
+        name = [string]$_.Name
+        deviceId = [string]$_.PNPDeviceID
+        class = 'USB'
+        status = [string]$_.Status
+        manufacturer = [string]$_.Manufacturer
+        hardwareIds = @($_.HardwareID | Where-Object { $_ })
+        problemCode = if ($null -ne $_.ConfigManagerErrorCode) {
+          [int]$_.ConfigManagerErrorCode
+        } else { $null }
+      }
+    }
+)
+$queues = @(
+  Get-CimInstance -ClassName Win32_Printer -Property Name,DriverName,PortName,PrinterStatus,WorkOffline -ErrorAction Stop |
+    Where-Object { $_.Name } |
+    ForEach-Object {
+      [pscustomobject]@{
+        name = [string]$_.Name
+        driverName = [string]$_.DriverName
+        portName = [string]$_.PortName
+        printerStatus = [int]$_.PrinterStatus
+        workOffline = [bool]$_.WorkOffline
+      }
+    }
+)
+$drivers = @(
+  Get-CimInstance -ClassName Win32_PrinterDriver -Property Name,DriverPath,SupportedPlatform,Version -ErrorAction Stop |
+    Where-Object { $_.Name -match '(?i)xprinter|xp-a160h' } |
+    ForEach-Object {
+      [pscustomobject]@{
+        name = [string]$_.Name
+        driverPath = [string]$_.DriverPath
+        platform = [string]$_.SupportedPlatform
+        version = [int]$_.Version
+      }
+    }
+)
+[pscustomobject]@{ devices = $devices; queues = $queues; drivers = $drivers } | ConvertTo-Json -Compress -Depth 5
+`;
+
+function normalizePrinterSettings(value = {}) {
+  const settings = value && typeof value === "object" ? value : {};
+  return {
+    printerName: typeof settings.printerName === "string" ? settings.printerName.trim() : "",
+    paperWidthMm: settings.paperWidthMm === 58 ? 58 : 80,
+    automaticDetection: settings.automaticDetection !== false,
+    automaticReceiptPrinting: settings.automaticReceiptPrinting !== false,
+  };
+}
+
+function normalizeInventoryRecord(value, fields) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Windows returned an invalid printer inventory record.");
+  }
+  const result = {};
+  for (const [field, type] of Object.entries(fields)) {
+    const item = value[field];
+    if (type === "string") {
+      if (item !== undefined && item !== null && typeof item !== "string") {
+        throw new Error(`Windows returned an invalid printer inventory field: ${field}.`);
+      }
+      result[field] = item ?? "";
+    } else if (type === "strings") {
+      if (item !== undefined && item !== null && !Array.isArray(item)) {
+        throw new Error(`Windows returned an invalid printer inventory field: ${field}.`);
+      }
+      result[field] = (item ?? []).filter((entry) => typeof entry === "string");
+    } else if (type === "number-or-null") {
+      if (item !== undefined && item !== null && !Number.isInteger(item)) {
+        throw new Error(`Windows returned an invalid printer inventory field: ${field}.`);
+      }
+      result[field] = item ?? null;
+    } else if (type === "boolean") {
+      result[field] = item === true;
+    }
+  }
+  return result;
+}
+
+function parseWindowsPrinterInventory(output) {
+  let parsed;
+  try {
+    parsed = JSON.parse(output);
+  } catch {
+    throw new Error("Windows returned unreadable printer inventory data.");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Windows returned an invalid printer inventory.");
+  }
+  const devices = Array.isArray(parsed.devices) ? parsed.devices.map((device) => normalizeInventoryRecord(device, {
+    name: "string",
+    deviceId: "string",
+    class: "string",
+    status: "string",
+    manufacturer: "string",
+    hardwareIds: "strings",
+    problemCode: "number-or-null",
+  })) : [];
+  const queues = Array.isArray(parsed.queues) ? parsed.queues.map((queue) => normalizeInventoryRecord(queue, {
+    name: "string",
+    driverName: "string",
+    portName: "string",
+    printerStatus: "number-or-null",
+    workOffline: "boolean",
+  })) : [];
+  const drivers = Array.isArray(parsed.drivers) ? parsed.drivers.map((driver) => normalizeInventoryRecord(driver, {
+    name: "string",
+    driverPath: "string",
+    platform: "string",
+    version: "number-or-null",
+  })) : [];
+  return { devices, queues, drivers };
+}
+
+function queryWindowsPrinterInventory(platform = process.platform) {
+  if (platform !== "win32") return Promise.resolve({ devices: [], queues: [], drivers: [] });
+  const encodedScript = Buffer.from(WINDOWS_INVENTORY_SCRIPT, "utf16le").toString("base64");
+  return new Promise((resolve, reject) => {
+    execFile("powershell.exe", [
+      "-NoLogo",
+      "-NoProfile",
+      "-NonInteractive",
+      "-EncodedCommand",
+      encodedScript,
+    ], {
+      encoding: "utf8",
+      maxBuffer: 1024 * 1024,
+      timeout: 30_000,
+      windowsHide: true,
+    }, (error, stdout, stderr) => {
+      if (error) {
+        const detail = stderr.trim();
+        reject(new Error(`Windows printer detection failed${detail ? `: ${detail}` : "."}`));
+        return;
+      }
+      try {
+        resolve(parseWindowsPrinterInventory(stdout));
+      } catch (parseError) {
+        reject(parseError);
+      }
+    });
+  });
+}
+
+function runPowerShellExecutable(executable, script, timeout) {
+  const encodedScript = Buffer.from(script, "utf16le").toString("base64");
+  return new Promise((resolve, reject) => {
+    execFile(executable, [
+      "-NoLogo",
+      "-NoProfile",
+      "-NonInteractive",
+      "-EncodedCommand",
+      encodedScript,
+    ], {
+      encoding: "utf8",
+      maxBuffer: 1024 * 1024,
+      timeout,
+      windowsHide: true,
+    }, (error, stdout, stderr) => {
+      if (error) {
+        const code = error.code;
+        if (error.killed) {
+          const failure = new Error("Windows did not finish verifying or launching the Xprinter driver. No installation was confirmed.");
+          failure.code = code;
+          reject(failure);
+        } else {
+          const detail = stderr.trim();
+          const failure = new Error(`Windows could not verify or start the Xprinter driver${detail ? `: ${detail}` : "."}`);
+          failure.code = code;
+          reject(failure);
+        }
+        return;
+      }
+      resolve(stdout.trim());
+    });
+  });
+}
+
+function runPowerShell(script, timeout) {
+  return runPowerShellExecutable("pwsh.exe", script, timeout).catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+    return runPowerShellExecutable("powershell.exe", script, timeout);
+  });
+}
+
+async function storeAndVerifyXpA160hDriver(tempDirectory, packageBytes) {
+  if (process.platform !== "win32") throw new Error("The XP-A160H driver installer is only available on Windows.");
+  if (!Buffer.isBuffer(packageBytes) || packageBytes.length === 0 || packageBytes.length > MAX_DRIVER_PACKAGE_BYTES) {
+    throw new Error("The downloaded Xprinter driver package is empty or exceeds the allowed size.");
+  }
+  const digest = createHash("sha256").update(packageBytes).digest("hex").toUpperCase();
+  if (digest !== XP_A160H_DRIVER_SHA256) {
+    throw new Error("The downloaded Xprinter driver does not match the verified official package. It was not opened.");
+  }
+  const filePath = path.join(tempDirectory, `smartpos-xprinter-xp-a160h-${randomUUID()}.exe`);
+  try {
+    await writeFile(filePath, packageBytes, { flag: "wx", mode: 0o600 });
+    const escapedPath = filePath.replace(/'/g, "''");
+    const signerThumbprint = await runPowerShell(
+      `$ErrorActionPreference = 'Stop'; $signature = Get-AuthenticodeSignature -LiteralPath '${escapedPath}'; if ($signature.Status.ToString() -ne 'Valid') { throw 'Authenticode signature is not valid.' }; $thumbprint = $signature.SignerCertificate.Thumbprint.ToUpperInvariant(); if ($thumbprint -ne '${XP_A160H_DRIVER_SIGNER}') { throw 'Unexpected Authenticode publisher.' }; [Console]::Out.Write($thumbprint)`,
+      60_000,
+    );
+    if (signerThumbprint.toUpperCase() !== XP_A160H_DRIVER_SIGNER) {
+      throw new Error("Windows did not confirm the expected Xprinter driver publisher. The package was not opened.");
+    }
+    return filePath;
+  } catch (error) {
+    try {
+      await unlink(filePath);
+    } catch (cleanupError) {
+      if (cleanupError.code !== "ENOENT") {
+        throw new AggregateError([error, cleanupError], "Xprinter driver verification failed and its temporary package could not be removed.");
+      }
+    }
+    throw error;
+  }
+}
+
+async function runVerifiedXpA160hInstaller(filePath) {
+  if (process.platform !== "win32") throw new Error("The XP-A160H driver installer is only available on Windows.");
+  const escapedPath = filePath.replace(/'/g, "''");
+  const exitCode = await runPowerShell(
+    `$ErrorActionPreference = 'Stop'; try { $installer = Start-Process -FilePath '${escapedPath}' -Verb RunAs -Wait -PassThru; [Console]::Out.Write([string]$installer.ExitCode) } catch { [Console]::Out.Write('CANCELLED') }`,
+    15 * 60_000,
+  );
+  if (exitCode === "CANCELLED") {
+    throw new Error("Windows canceled or blocked administrator approval. No driver installation was confirmed.");
+  }
+  if (!/^-?\d+$/.test(exitCode)) {
+    throw new Error("Windows did not return an installer exit code. Verify the driver in Windows printer settings.");
+  }
+  const numericExitCode = Number(exitCode);
+  if (numericExitCode !== 0) {
+    throw new Error(`The Xprinter installer exited with code ${numericExitCode}. Verify the driver in Windows printer settings.`);
+  }
+}
+
+module.exports = {
+  DEFAULT_PRINTER_SETTINGS,
+  normalizePrinterSettings,
+  parseWindowsPrinterInventory,
+  queryWindowsPrinterInventory,
+  XP_A160H_DRIVER_URL,
+  DRIVER_DOWNLOAD_REFERER,
+  MAX_DRIVER_PACKAGE_BYTES,
+  storeAndVerifyXpA160hDriver,
+  runVerifiedXpA160hInstaller,
+};

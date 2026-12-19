@@ -3,9 +3,13 @@ import { useCallback, useEffect, useState } from "react";
 import { getErrorMessage } from "../../api";
 import {
   discoverReceiptPrinterStatus,
+  getReceiptPrinterSettings,
   saveReceiptPrinter,
+  saveReceiptPrinterSettings,
   testReceiptPrinter,
   type ReceiptPrinterDiscovery,
+  type ReceiptPrinterSettings,
+  type WindowsPrinterInventory,
 } from "../../thermal-printer";
 
 export function PrinterManagementPage() {
@@ -18,13 +22,27 @@ export function PrinterManagementPage() {
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [settings, setSettings] = useState<ReceiptPrinterSettings>({
+    printerName: "",
+    paperWidthMm: 80,
+    automaticDetection: true,
+    automaticReceiptPrinting: true,
+  });
+  const [inventory, setInventory] = useState<WindowsPrinterInventory>({ devices: [], queues: [], drivers: [] });
+  const [installingDriver, setInstallingDriver] = useState(false);
 
-  const refresh = useCallback(async (discoverQz = false) => {
+  const refresh = useCallback(async (discoverQz = false, loadUsbInventory = true) => {
     try {
       const current = await discoverReceiptPrinterStatus({
         includeQzDiscovery: discoverQz && !window.smartPosDesktop,
       });
       setDiscovery(current);
+      setSettings(await getReceiptPrinterSettings());
+      if (window.smartPosDesktop && loadUsbInventory) {
+        setInventory(await window.smartPosDesktop.getPrinterInventory());
+      } else {
+        if (!window.smartPosDesktop) setInventory({ devices: [], queues: [], drivers: [] });
+      }
       setError("");
     } catch (reason) {
       setError(getErrorMessage(reason));
@@ -35,7 +53,10 @@ export function PrinterManagementPage() {
 
   useEffect(() => {
     void refresh();
-    const stopListening = window.smartPosDesktop?.onPrintersChanged(() => void refresh());
+    const stopListening = window.smartPosDesktop?.onPrintersChanged((snapshot) => {
+      setInventory(snapshot.inventory);
+      void refresh(false, false);
+    });
     return () => {
       stopListening?.();
     };
@@ -46,8 +67,50 @@ export function PrinterManagementPage() {
     try {
       await saveReceiptPrinter(printerName);
       setDiscovery((current) => ({ ...current, selectedPrinterName: printerName }));
+      setSettings((current) => ({ ...current, printerName }));
       setNotice(`Default receipt printer saved: ${printerName}.`);
       setError("");
+    } catch (reason) {
+      setError(getErrorMessage(reason));
+    }
+  };
+
+  const installXprinterDriver = async () => {
+    if (!window.smartPosDesktop) return;
+    setInstallingDriver(true);
+    setNotice("");
+    try {
+      const result = await window.smartPosDesktop.installXpA160hDriver();
+      if (result.status === "cancelled") {
+        setNotice("Driver installation was cancelled. No driver change was made.");
+      } else {
+        setNotice(`Windows now reports the installed driver "${result.driverName}".`);
+        await refresh();
+      }
+      setError("");
+    } catch (reason) {
+      setError(getErrorMessage(reason));
+    } finally {
+      setInstallingDriver(false);
+    }
+  };
+
+  const updateSetting = async (update: Partial<ReceiptPrinterSettings>) => {
+    const next = { ...settings, ...update };
+    try {
+      await saveReceiptPrinterSettings(next);
+      setSettings(next);
+      setNotice("Printer settings saved on this computer.");
+      setError("");
+    } catch (reason) {
+      setError(getErrorMessage(reason));
+    }
+  };
+
+  const openVendorDriverPage = async () => {
+    try {
+      if (window.smartPosDesktop) await window.smartPosDesktop.openXprinterSupport();
+      else window.open("https://www.xprinter.net/companyfile/11/", "_blank", "noopener,noreferrer");
     } catch (reason) {
       setError(getErrorMessage(reason));
     }
@@ -69,6 +132,10 @@ export function PrinterManagementPage() {
   };
 
   const selectedPrinter = discovery.printers.find(({ name }) => name === discovery.selectedPrinterName);
+  const installedXprinterDriver = inventory.drivers.find((driver) => /xprinter|xp-a160h/i.test(driver.name));
+  const xprinterUsbDetected = inventory.devices.some((device) => /xprinter/i.test(device.name));
+  const xprinterDetected = inventory.devices.some((device) => /xprinter/i.test(device.name))
+    || discovery.printers.some((printer) => /xprinter/i.test(printer.name));
 
   return <section className="page-content enterprise-page">
     <div className="page-heading">
@@ -90,6 +157,7 @@ export function PrinterManagementPage() {
         <div><span>Connection status</span><strong>{selectedPrinter?.status ?? (discovery.selectedPrinterName ? "Disconnected" : "No printer selected")}</strong></div>
         <div><span>Printer type</span><strong>{selectedPrinter?.type ?? "Unknown"}</strong></div>
         <div><span>Default printer</span><strong>{selectedPrinter?.isDefault ? "Yes" : "No"}</strong></div>
+        <div><span>Receipt paper</span><strong>{settings.paperWidthMm}mm</strong></div>
       </div>
       <div className="printer-management-form">
         <label htmlFor="receipt-printer-select">Change default printer
@@ -109,6 +177,25 @@ export function PrinterManagementPage() {
         </button>
         <span role="status">{discovery.printers.length} printer queue{discovery.printers.length === 1 ? "" : "s"} detected</span>
       </div>
+      <div className="printer-management-form">
+        <label htmlFor="receipt-paper-width">Receipt paper width
+          <select id="receipt-paper-width" value={settings.paperWidthMm}
+            onChange={(event) => void updateSetting({ paperWidthMm: event.target.value === "58" ? 58 : 80 })}>
+            <option value={58}>58mm</option>
+            <option value={80}>80mm</option>
+          </select>
+        </label>
+        <label className="printer-setting-toggle">
+          <input type="checkbox" checked={settings.automaticDetection}
+            onChange={(event) => void updateSetting({ automaticDetection: event.target.checked })} />
+          Automatically detect and select available printers
+        </label>
+        <label className="printer-setting-toggle">
+          <input type="checkbox" checked={settings.automaticReceiptPrinting}
+            onChange={(event) => void updateSetting({ automaticReceiptPrinting: event.target.checked })} />
+          Print receipts automatically after completed sales
+        </label>
+      </div>
       {discovery.printers.length > 0 && <div className="product-table-wrap"><table className="product-table">
         <thead><tr><th>Printer</th><th>Type</th><th>Status</th><th>OS default</th><th>POS default</th></tr></thead>
         <tbody>{discovery.printers.map((printer) => <tr key={printer.name}>
@@ -117,12 +204,53 @@ export function PrinterManagementPage() {
           <td>{printer.name === discovery.selectedPrinterName ? "Yes" : "No"}</td>
         </tr>)}</tbody>
       </table></div>}
+      {window.smartPosDesktop && <>
+        <h3>Connected USB printer devices</h3>
+        {inventory.devices.length
+          ? <div className="product-table-wrap"><table className="product-table">
+            <thead><tr><th>Windows device name</th><th>Reported manufacturer</th><th>Hardware ID</th><th>Device status</th><th>PnP driver check</th></tr></thead>
+            <tbody>{inventory.devices.map((device) => <tr key={device.deviceId}>
+              <td>{device.name}</td>
+              <td>{device.manufacturer || "Not reported"}</td>
+              <td><code>{device.hardwareIds.join(", ") || device.deviceId}</code></td>
+              <td>{device.status}</td>
+              <td>{device.problemCode === 0
+                ? "No Windows PnP problem reported; this does not verify the thermal print driver"
+                : device.problemCode === null ? "Unknown" : `Windows problem code ${device.problemCode}`}</td>
+            </tr>)}</tbody>
+          </table></div>
+          : <p role="status">No matching USB printer device was detected. Printer queues connected over network or COM may still appear above.</p>}
+        <h3>Installed Windows printer queues</h3>
+        {inventory.queues.length
+          ? <div className="product-table-wrap"><table className="product-table">
+            <thead><tr><th>Queue</th><th>Installed print driver</th><th>Port</th><th>Windows status</th></tr></thead>
+            <tbody>{inventory.queues.map((queue) => <tr key={queue.name}>
+              <td>{queue.name}</td><td>{queue.driverName || "Not reported"}</td><td>{queue.portName || "Not reported"}</td>
+              <td>{queue.workOffline ? "Offline" : `Printer status ${queue.printerStatus ?? "unknown"}`}</td>
+            </tr>)}</tbody>
+          </table></div>
+          : <p role="status">Windows did not report any installed printer queues.</p>}
+        <div className="printer-driver-guidance">
+          <strong>Driver installation</strong>
+          <p>Smart POS reports the USB hardware ID and the installed Windows queue driver but does not guess or silently install a driver. The detected device identity must match the exact printer model and a signed vendor package before automatic installation is safe.</p>
+          {installedXprinterDriver && <p role="status">Windows reports the Xprinter driver "{installedXprinterDriver.name}" as installed. The queue and physical printer still need to be verified.</p>}
+          {window.smartPosDesktop && xprinterUsbDetected && !installedXprinterDriver && <button
+            type="button"
+            className="button button-primary"
+            disabled={installingDriver}
+            onClick={() => void installXprinterDriver()}
+          >{installingDriver ? "Verifying and starting installer…" : "Install verified XP-A160H driver"}</button>}
+          {xprinterDetected && <button type="button" className="button button-light" onClick={() => void openVendorDriverPage()}>
+            Open official Xprinter 80mm driver page
+          </button>}
+        </div>
+      </>}
       {!loading && discovery.printers.length === 0 && !error && <p role="status">
         {window.smartPosDesktop
           ? "No installed printer queues found. Install the printer driver and verify the Windows queue."
           : "No printer queues are loaded. Select Discover printers to query QZ Tray."}
       </p>}
-      <p className="muted-copy">Printer preferences are stored locally on this computer. QZ Tray certificate authentication and RSA-SHA512 signing remain required for receipt printing.</p>
+      <p className="muted-copy">Printer preferences are stored locally on this computer. QZ Tray certificate authentication and RSA-SHA512 signing remain required for receipt printing. Automatic detection uses Windows device and queue metadata; it never installs a driver or changes the Windows default printer.</p>
     </section>
   </section>;
 }

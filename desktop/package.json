@@ -21,6 +21,7 @@
     "files": [
       "main.cjs",
       "preload.cjs",
+      "printer-management.cjs",
       "package.json"
     ],
     "extraResources": [

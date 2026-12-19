@@ -8,6 +8,7 @@ import type { KeyboardEvent } from "react";
 import { api, getErrorMessage, type Product, type User } from "../../api";
 import {
   discoverReceiptPrinterStatus,
+  getReceiptPrinterSettings,
   print80mmReceipt,
   saveReceiptPrinter,
   type SaleReceipt,
@@ -28,7 +29,7 @@ type PosCustomer = { id: number; name: string; phone: string | null };
 type ReceiptPrintJob = {
   saleId: number;
   receiptNumber: string;
-  status: "printing" | "failed" | "printed";
+  status: "printing" | "failed" | "printed" | "skipped";
   error?: string;
 };
 
@@ -713,14 +714,22 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
       stopListening?.();
     };
   }, []);
-  async function runReceiptPrint(saleId: number, receiptNumber: string): Promise<void> {
+  async function runReceiptPrint(saleId: number, receiptNumber: string, force = false): Promise<void> {
     if (receiptPrintsInFlightRef.current.has(saleId) || receiptPrintsSentRef.current.has(saleId)) return;
     receiptPrintsInFlightRef.current.add(saleId);
-    setReceiptPrintJobs((jobs) => [
-      { saleId, receiptNumber, status: "printing" as const },
-      ...jobs.filter((job) => job.saleId !== saleId),
-    ].slice(0, 5));
     try {
+      const printerSettings = await getReceiptPrinterSettings();
+      if (!force && !printerSettings.automaticReceiptPrinting) {
+        setReceiptPrintJobs((jobs) => [
+          { saleId, receiptNumber, status: "skipped" as const },
+          ...jobs.filter((job) => job.saleId !== saleId),
+        ].slice(0, 5));
+        return;
+      }
+      setReceiptPrintJobs((jobs) => [
+        { saleId, receiptNumber, status: "printing" as const },
+        ...jobs.filter((job) => job.saleId !== saleId),
+      ].slice(0, 5));
       const { data: receipt } = await api.get<SaleReceipt>(`/pos/sales/${saleId}/receipt`);
       const current = await discoverReceiptPrinterStatus({ includeQzDiscovery: !window.smartPosDesktop });
       const printer = current.selectedPrinterName;
@@ -1906,23 +1915,25 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
         role={job.status === "failed" ? "alert" : "status"}
         aria-live={job.status === "failed" ? "assertive" : "polite"}
       >
-        <span>{job.status === "printing"
+        <span>        {job.status === "printing"
           ? `Sale ${job.receiptNumber} is saved. Sending its receipt to the printer…`
           : job.status === "printed"
             ? `Receipt ${job.receiptNumber} sent to the printer.`
-            : `Sale ${job.receiptNumber} is saved, but printing failed: ${job.error}`}</span>
-        {job.status === "failed" && <button
+            : job.status === "skipped"
+              ? `Sale ${job.receiptNumber} is saved. Automatic receipt printing is disabled.`
+              : `Sale ${job.receiptNumber} is saved, but printing failed: ${job.error}`}</span>
+        {(job.status === "failed" || job.status === "skipped") && <button
           type="button"
           disabled={receiptPrintsInFlightRef.current.has(job.saleId)}
-          onClick={() => void runReceiptPrint(job.saleId, job.receiptNumber)}
-        >Retry receipt</button>}
+          onClick={() => void runReceiptPrint(job.saleId, job.receiptNumber, true)}
+        >{job.status === "failed" ? "Retry receipt" : "Print receipt"}</button>}
       </div>)}
       {receiptPrinterOpen && <div className="pos-confirm-screen pos-payment-modal-overlay" role="dialog" aria-modal="true" aria-labelledby="receipt-printer-title">
         <section className="pos-payment-dialog receipt-printer-dialog">
           <button type="button" className="pos-payment-dialog-close" aria-label="Close printer settings" onClick={() => setReceiptPrinterOpen(false)}><X size={18} /></button>
           <span className="pos-confirm-eyebrow">LOCAL RECEIPT PRINTER</span>
           <h2 id="receipt-printer-title">Receipt printer settings</h2>
-          <p>QZ Tray connects this register to an installed 80mm printer. The printer selection is saved on this cashier computer.</p>
+          <p>QZ Tray sends receipts to the installed printer queue. The selected printer and receipt paper width are saved on this cashier computer.</p>
           <label className="pos-modal-input">Installed printer
             <select
               value={receiptPrinterDraft}

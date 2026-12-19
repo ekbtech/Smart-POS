@@ -3036,6 +3036,10 @@ button.inventory-metric:hover, button.inventory-metric.selected { border-color: 
 .printer-management-form { display: grid; max-width: 520px; gap: 8px; padding: 8px 0 16px; }
 .printer-management-form label { display: grid; gap: 6px; color: #68756c; font-size: 10px; font-weight: 700; }
 .printer-management-form select { width: 100%; }
+.printer-management-form .printer-setting-toggle { display: flex; align-items: center; gap: 8px; font-weight: 500; }
+.printer-setting-toggle input { width: 15px; height: 15px; margin: 0; accent-color: #17633a; }
+.printer-driver-guidance { display: grid; gap: 8px; margin-top: 18px; padding: 14px; border: 1px solid var(--pos-border); border-radius: 6px; background: #f7faf7; color: #34463a; font-size: 11px; }
+.printer-driver-guidance p { margin: 0; color: #78857c; line-height: 1.5; }
 .muted-copy { color: #78857c; font-size: 10px; line-height: 1.5; }
 .cashier-payment-breakdown strong, .cashier-activity-row strong { color: #26372d; white-space: nowrap; }
 .cashier-detail-section .product-table { min-width: 760px; }
