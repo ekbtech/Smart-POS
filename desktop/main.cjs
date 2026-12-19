@@ -137,7 +137,8 @@ app.whenReady().then(async () => {
       }
       try {
         if (!(await stat(filePath)).isFile()) filePath = path.join(clientDistPath, "index.html");
-      } catch {
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
         if (path.extname(filePath)) return new Response("Not found", { status: 404 });
         filePath = path.join(clientDistPath, "index.html");
       }
