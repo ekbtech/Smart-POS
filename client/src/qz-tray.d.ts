@@ -17,6 +17,7 @@ declare module "qz-tray" {
     };
     printers: {
       find(): Promise<string[]>;
+      details(): Promise<unknown>;
       getDefault(): Promise<string>;
     };
     configs: {

@@ -1,9 +1,10 @@
 import { Printer, RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { getErrorMessage } from "../../api";
 import {
   discoverReceiptPrinterStatus,
   getReceiptPrinterSettings,
+  onQzTrayConnectionChange,
   saveReceiptPrinter,
   saveReceiptPrinterSettings,
   testReceiptPrinter,
@@ -19,6 +20,7 @@ export function PrinterManagementPage() {
     selectedPrinterName: "",
   });
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -31,14 +33,22 @@ export function PrinterManagementPage() {
   const [inventory, setInventory] = useState<WindowsPrinterInventory>({ devices: [], queues: [], drivers: [] });
   const [installingDriver, setInstallingDriver] = useState(false);
   const [lastRefresh, setLastRefresh] = useState<Date | null>(null);
+  const [discoveryStatus, setDiscoveryStatus] = useState<"Connected" | "Disconnected" | "Detecting" | "Ready" | "Error">("Detecting");
+  const refreshInFlight = useRef(false);
 
-  const refresh = useCallback(async (discoverQz = false, loadUsbInventory = true) => {
+  const refresh = useCallback(async (loadUsbInventory = true) => {
+    if (refreshInFlight.current) return;
+    refreshInFlight.current = true;
+    setRefreshing(true);
+    setDiscoveryStatus("Detecting");
     try {
-      const current = await discoverReceiptPrinterStatus({
-        includeQzDiscovery: discoverQz && !window.smartPosDesktop,
-      });
+      const current = await discoverReceiptPrinterStatus();
       setDiscovery(current);
       setSettings(await getReceiptPrinterSettings());
+      const selected = current.printers.find(({ name }) => name === current.selectedPrinterName);
+      setDiscoveryStatus(selected
+        ? selected.status === "Ready" ? "Ready" : selected.isConnected ? "Connected" : "Disconnected"
+        : "Disconnected");
       if (window.smartPosDesktop && loadUsbInventory) {
         const nextInventory = await window.smartPosDesktop.getPrinterInventory();
         setInventory(nextInventory);
@@ -49,22 +59,53 @@ export function PrinterManagementPage() {
       }
       setError("");
     } catch (reason) {
+      setDiscoveryStatus("Error");
+      if (!window.smartPosDesktop) {
+        setDiscovery((current) => {
+          const selected = current.printers.find(({ name }) => name === current.selectedPrinterName);
+          return {
+            ...current,
+            printers: selected
+              ? [{ ...selected, status: "Disconnected", isConnected: false }]
+              : [],
+          };
+        });
+      }
       setError(getErrorMessage(reason));
     } finally {
+      refreshInFlight.current = false;
+      setRefreshing(false);
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void refresh();
-    const liveRefresh = window.setInterval(() => void refresh(false, true), 5_000);
+    const liveRefresh = window.setInterval(() => void refresh(true), 5_000);
+    const stopQzListening = window.smartPosDesktop ? undefined : onQzTrayConnectionChange((connected) => {
+      if (connected) {
+        void refresh();
+        return;
+      }
+      setDiscoveryStatus("Disconnected");
+      setDiscovery((current) => {
+        const selected = current.printers.find(({ name }) => name === current.selectedPrinterName);
+        return {
+          ...current,
+          printers: selected
+            ? [{ ...selected, status: "Disconnected", isConnected: false }]
+            : [],
+        };
+      });
+    });
     const stopListening = window.smartPosDesktop?.onPrintersChanged((snapshot) => {
       setInventory(snapshot.inventory);
       setLastRefresh(snapshot.inventory.sampledAt ? new Date(snapshot.inventory.sampledAt) : new Date());
-      void refresh(false, false);
+      void refresh(false);
     });
     return () => {
       window.clearInterval(liveRefresh);
+      stopQzListening?.();
       stopListening?.();
     };
   }, [refresh]);
@@ -144,9 +185,12 @@ export function PrinterManagementPage() {
     return "Status unavailable";
   };
   const getStatusColor = (status: string) => {
+    if (status === "Ready" || status === "Connected") return "connected";
+    if (status === "Disconnected") return "offline";
+    if (status === "Detecting") return "busy";
+    if (status === "Error") return "error";
     if (status === "Printing") return "printing";
     if (status === "Busy") return "busy";
-    if (status === "Error") return "error";
     if (status === "Offline") return "offline";
     if (status === "Paper Out" || status === "Paper Jam") return "paper";
     if (status === "Connected - Idle") return "connected";
@@ -162,15 +206,20 @@ export function PrinterManagementPage() {
   return <section className="page-content enterprise-page">
     <div className="page-heading">
       <div><div className="eyebrow"><span className="eyebrow-dot" /> LOCAL POS DEVICE</div><h1>Printer management</h1></div>
-      <button type="button" className="button button-light" onClick={() => void refresh(true)} disabled={loading}>
-        <RefreshCw size={16} /> {loading ? "Refreshing…" : "Refresh Printers"}
+      <button type="button" className="button button-light" onClick={() => void refresh()} disabled={loading || refreshing}>
+        <RefreshCw size={16} /> {loading || refreshing ? "Detecting…" : "Refresh Printers"}
       </button>
     </div>
     <section className="panel" aria-labelledby="receipt-printer-heading">
       <div className="enterprise-toolbar">
         <div><h2 id="receipt-printer-heading">Receipt printer</h2>
-          <p>USB, network, and driver-managed COM connections appear as installed operating-system queues. Background detection does not connect to QZ Tray.</p></div>
+          <p>Printer queues refresh automatically while this page is open. QZ Tray supplies the live queue names in the browser; the desktop app also shows Windows spooler and USB status.</p></div>
         <Printer size={22} aria-hidden="true" />
+      </div>
+      <div className="printer-refresh-meta" role="status">
+        <span>Discovery: {discoveryStatus}</span>
+        <span>{lastRefresh ? `Last successful refresh: ${lastRefresh.toLocaleTimeString("en-KE")}` : "Waiting for first printer refresh"}</span>
+        <span>Automatic refresh every 5 seconds</span>
       </div>
       {error && <div className="mpesa-config-error" role="alert">{error}</div>}
       {notice && <div className="success-banner" role="status">{notice}</div>}
@@ -186,8 +235,10 @@ export function PrinterManagementPage() {
           <select id="receipt-printer-select" value={discovery.selectedPrinterName}
             onChange={(event) => void changeDefault(event.target.value)}>
             {!discovery.selectedPrinterName && <option value="">Select an available printer</option>}
-            {discovery.printers.map((printer) => <option key={printer.name} value={printer.name}>
-              {printer.name}{printer.isDefault ? " (OS default)" : ""}{printer.isConnected ? "" : " (attention required)"}
+            {discovery.selectedPrinterName && !selectedPrinter?.isConnected
+              && <option value={discovery.selectedPrinterName} disabled>{discovery.selectedPrinterName} (Disconnected)</option>}
+            {discovery.printers.filter(({ isConnected }) => isConnected).map((printer) => <option key={printer.name} value={printer.name}>
+              {printer.name}{printer.isDefault ? " (OS default)" : ""}
             </option>)}
           </select>
         </label>
@@ -243,10 +294,6 @@ export function PrinterManagementPage() {
           </table></div>
           : <p role="status">No matching USB printer device was detected. Printer queues connected over network or COM may still appear above.</p>}
         <h3>Installed Windows printer queues</h3>
-        <div className="printer-refresh-meta" role="status">
-          <span>{lastRefresh ? `Last successful refresh: ${lastRefresh.toLocaleTimeString("en-KE")}` : "Waiting for first printer refresh"}</span>
-          <span>Live refresh every 5 seconds</span>
-        </div>
         {inventory.queues.length
           ? <div className="product-table-wrap"><table className="product-table">
             <thead><tr><th>Printer</th><th>Connection type</th><th>Installed print driver</th><th>Port</th><th>Live status</th><th>POS default</th></tr></thead>
@@ -278,9 +325,9 @@ export function PrinterManagementPage() {
       {!loading && discovery.printers.length === 0 && !error && <p role="status">
         {window.smartPosDesktop
           ? "No installed printer queues found. Install the printer driver and verify the Windows queue."
-          : "No printer queues are loaded. Select Discover printers to query QZ Tray."}
+          : "No printer queues are available. Make sure QZ Tray is running and authenticated."}
       </p>}
-      <p className="muted-copy">Printer preferences are stored locally on this computer. QZ Tray certificate authentication and RSA-SHA512 signing remain required for receipt printing. Automatic detection uses Windows device and queue metadata; it never installs a driver or changes the Windows default printer.</p>
+      <p className="muted-copy">Printer preferences are stored locally on this computer. QZ Tray certificate authentication and RSA-SHA512 signing remain required for receipt printing. Browser detection queries live QZ Tray queues; the desktop app also uses Windows device and queue metadata. Detection never installs a driver or changes the Windows default printer.</p>
     </section>
   </section>;
 }

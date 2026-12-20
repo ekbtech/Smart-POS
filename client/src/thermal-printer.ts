@@ -39,6 +39,10 @@ let qzConnectionPromise: Promise<QzTrayApi> | undefined;
 let securityConfigured = false;
 let qzConnectionClosed = false;
 let qzCloseCallbackConfigured = false;
+let printerDiscoveryPromise: Promise<ReceiptPrinterDiscovery> | undefined;
+let qzPrinterDetailsFingerprint: string | undefined;
+let qzPrinterDetailsCache: QzPrinterDetails[] | undefined;
+const qzConnectionListeners = new Set<(connected: boolean) => void>();
 
 export type ReceiptPrinterInfo = {
   name: string;
@@ -56,9 +60,15 @@ export type ReceiptPrinterDiscovery = {
 
 export type ReceiptPrinterSettings = {
   printerName: string;
+  printerIdentity?: ReceiptPrinterIdentity;
   paperWidthMm: 58 | 80;
   automaticDetection: boolean;
   automaticReceiptPrinting: boolean;
+};
+
+export type ReceiptPrinterIdentity = {
+  key: "pnpdeviceid" | "hardwareid" | "deviceid" | "serialnumber" | "portname" | "port";
+  value: string;
 };
 
 export type WindowsUsbPrinterDevice = {
@@ -155,7 +165,12 @@ async function getConnectedQz(): Promise<QzTrayApi> {
   const qz = await qzApiPromise;
   configureSecurity(qz);
   if (!qzCloseCallbackConfigured) {
-    qz.websocket.setClosedCallbacks(() => { qzConnectionClosed = true; });
+    qz.websocket.setClosedCallbacks(() => {
+      qzConnectionClosed = true;
+      qzPrinterDetailsFingerprint = undefined;
+      qzPrinterDetailsCache = undefined;
+      qzConnectionListeners.forEach((listener) => listener(false));
+    });
     qzCloseCallbackConfigured = true;
   }
   if (qz.websocket.isActive() && !qzConnectionClosed) return qz;
@@ -163,6 +178,7 @@ async function getConnectedQz(): Promise<QzTrayApi> {
     qzConnectionPromise = qz.websocket.connect({ retries: 2, delay: 1 })
       .then(() => {
         qzConnectionClosed = false;
+        qzConnectionListeners.forEach((listener) => listener(true));
         return qz;
       })
       .finally(() => { qzConnectionPromise = undefined; });
@@ -170,9 +186,145 @@ async function getConnectedQz(): Promise<QzTrayApi> {
   return qzConnectionPromise;
 }
 
+export function onQzTrayConnectionChange(listener: (connected: boolean) => void): () => void {
+  qzConnectionListeners.add(listener);
+  return () => qzConnectionListeners.delete(listener);
+}
+
 async function discoverReceiptPrinters(): Promise<string[]> {
   const qz = await getConnectedQz();
   return qz.printers.find();
+}
+
+type QzPrinterDetails = Record<string, unknown>;
+
+const printerIdentityKeys: ReceiptPrinterIdentity["key"][] = [
+  "pnpdeviceid",
+  "hardwareid",
+  "deviceid",
+  "serialnumber",
+  "portname",
+  "port",
+];
+
+function normalizePrinterIdentity(value: unknown): ReceiptPrinterIdentity | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const identity = value as Partial<ReceiptPrinterIdentity>;
+  if (typeof identity.key !== "string" || !printerIdentityKeys.includes(identity.key as ReceiptPrinterIdentity["key"])
+    || typeof identity.value !== "string" || !identity.value.trim()) return undefined;
+  return { key: identity.key as ReceiptPrinterIdentity["key"], value: identity.value.trim().toLowerCase() };
+}
+
+function getQzPrinterName(details: QzPrinterDetails): string {
+  const fields = new Map(Object.entries(details).map(([key, value]) => [key.toLowerCase(), value]));
+  for (const key of ["name", "printerName", "queueName", "printer"]) {
+    const value = fields.get(key.toLowerCase());
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+
+function getQzPrinterIdentity(details: QzPrinterDetails): ReceiptPrinterIdentity | undefined {
+  const fields: Record<ReceiptPrinterIdentity["key"], string[]> = {
+    pnpdeviceid: ["pnpDeviceId", "pnpDeviceID"],
+    hardwareid: ["hardwareId", "hardwareID", "hardwareIds"],
+    deviceid: ["deviceId", "deviceID"],
+    serialnumber: ["serialNumber", "serial"],
+    portname: ["portName"],
+    port: ["port"],
+  };
+  const detailFields = new Map(Object.entries(details).map(([key, value]) => [key.toLowerCase(), value]));
+  for (const identityKey of printerIdentityKeys) {
+    for (const field of fields[identityKey]) {
+      const value = detailFields.get(field.toLowerCase());
+      if (typeof value === "string" && value.trim()) {
+        return { key: identityKey, value: value.trim().toLowerCase() };
+      }
+      if (Array.isArray(value)) {
+        const firstValue = value.find((entry): entry is string => typeof entry === "string" && Boolean(entry.trim()));
+        if (firstValue) return { key: identityKey, value: firstValue.trim().toLowerCase() };
+      }
+    }
+  }
+  return undefined;
+}
+
+function identitiesMatch(left: ReceiptPrinterIdentity | undefined, right: ReceiptPrinterIdentity | undefined): boolean {
+  return Boolean(left && right && left.key === right.key && left.value === right.value);
+}
+
+async function getQzPrinterDetails(printerNames?: string[]): Promise<QzPrinterDetails[]> {
+  const fingerprint = printerNames ? [...printerNames].sort().join("\0") : undefined;
+  if (fingerprint !== undefined && fingerprint === qzPrinterDetailsFingerprint && qzPrinterDetailsCache) {
+    return qzPrinterDetailsCache;
+  }
+  const qz = await getConnectedQz();
+  const result: unknown = await qz.printers.details();
+  if (Array.isArray(result)) {
+    const details = result.filter((item): item is QzPrinterDetails =>
+      Boolean(item) && typeof item === "object" && !Array.isArray(item));
+    if (fingerprint !== undefined) {
+      qzPrinterDetailsFingerprint = fingerprint;
+      qzPrinterDetailsCache = details;
+    }
+    return details;
+  }
+  if (result && typeof result === "object") {
+    const record = result as QzPrinterDetails;
+    const details = getQzPrinterName(record)
+      ? [record]
+      : Object.entries(record).flatMap(([name, item]) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+      const details = item as QzPrinterDetails;
+      return [{ ...details, ...(getQzPrinterName(details) ? {} : { name }) }];
+    });
+    if (fingerprint !== undefined) {
+      qzPrinterDetailsFingerprint = fingerprint;
+      qzPrinterDetailsCache = details;
+    }
+    return details;
+  }
+  if (fingerprint !== undefined) {
+    qzPrinterDetailsFingerprint = fingerprint;
+    qzPrinterDetailsCache = [];
+  }
+  return [];
+}
+
+async function updateSavedPrinterIdentity(
+  printerName: string,
+  settings: ReceiptPrinterSettings,
+  qzDetails: QzPrinterDetails[],
+): Promise<ReceiptPrinterSettings> {
+  const matchingDetails = qzDetails.filter((details) =>
+    getQzPrinterName(details).toLowerCase() === printerName.toLowerCase());
+  if (matchingDetails.length !== 1) return settings;
+  const identity = getQzPrinterIdentity(matchingDetails[0]);
+  if (!identity || identitiesMatch(identity, settings.printerIdentity)) return settings;
+  const updated = { ...settings, printerIdentity: identity };
+  await saveReceiptPrinterSettings(updated);
+  return updated;
+}
+
+async function resolveRenamedPrinter(
+  printerNames: string[],
+  settings: ReceiptPrinterSettings,
+  qzDetails: QzPrinterDetails[],
+): Promise<ReceiptPrinterSettings> {
+  const identity = normalizePrinterIdentity(settings.printerIdentity);
+  if (!settings.printerName || !identity || printerNames.includes(settings.printerName)) return settings;
+  const currentNames = new Map(printerNames.map((name) => [name.toLowerCase(), name]));
+  const matches = qzDetails.flatMap((details) => {
+    const currentName = currentNames.get(getQzPrinterName(details).toLowerCase());
+    return currentName && identitiesMatch(getQzPrinterIdentity(details), identity)
+      ? [{ details, currentName }]
+      : [];
+  });
+  if (matches.length !== 1) return settings;
+  const printerName = matches[0].currentName;
+  const updated = { ...settings, printerName };
+  await saveReceiptPrinterSettings(updated);
+  return updated;
 }
 
 export function suggestReceiptPrinter(printers: string[]): string {
@@ -193,8 +345,15 @@ export async function getReceiptPrinterSettings(): Promise<ReceiptPrinterSetting
     throw new Error("Saved printer settings are invalid. Reconfigure the receipt printer in Settings.");
   }
   const value = parsed as Partial<ReceiptPrinterSettings>;
+  const printerIdentity = value.printerIdentity === undefined
+    ? undefined
+    : normalizePrinterIdentity(value.printerIdentity);
+  if (value.printerIdentity !== undefined && !printerIdentity) {
+    throw new Error("Saved printer identity is invalid. Reconfigure the receipt printer in Settings.");
+  }
   return {
     printerName: typeof value.printerName === "string" ? value.printerName.trim() : getLocalStoragePrinter(),
+    ...(printerIdentity ? { printerIdentity } : {}),
     paperWidthMm: value.paperWidthMm === 58 ? 58 : 80,
     automaticDetection: value.automaticDetection !== false,
     automaticReceiptPrinting: value.automaticReceiptPrinting !== false,
@@ -223,8 +382,22 @@ export async function getSavedReceiptPrinter(): Promise<string> {
 export async function saveReceiptPrinter(printerName: string): Promise<void> {
   const normalizedName = printerName.trim();
   if (!normalizedName) throw new Error("Choose a printer before saving.");
-  const settings = await getReceiptPrinterSettings();
-  await saveReceiptPrinterSettings({ ...settings, printerName: normalizedName });
+  let settings = await getReceiptPrinterSettings();
+  let printerIdentity: ReceiptPrinterIdentity | undefined;
+  if (!window.smartPosDesktop) {
+    const printers = await discoverReceiptPrinters();
+    if (!printers.includes(normalizedName)) {
+      throw new Error("The selected printer is no longer available in QZ Tray. Refresh the printer list and choose a current queue.");
+    }
+    const details = await getQzPrinterDetails();
+    const matchingDetails = details.filter((item) =>
+      getQzPrinterName(item).toLowerCase() === normalizedName.toLowerCase());
+    if (matchingDetails.length === 1) printerIdentity = getQzPrinterIdentity(matchingDetails[0]);
+  }
+  settings = { ...settings, printerName: normalizedName };
+  if (printerIdentity) settings.printerIdentity = printerIdentity;
+  else delete settings.printerIdentity;
+  await saveReceiptPrinterSettings(settings);
 }
 
 function getPrinterStatus(status: number): { label: string; isConnected: boolean } {
@@ -242,12 +415,34 @@ async function getOsPrinters(): Promise<OsPrinter[]> {
 export async function discoverReceiptPrinterStatus(
   options: { includeQzDiscovery?: boolean } = {},
 ): Promise<ReceiptPrinterDiscovery> {
+  if (!printerDiscoveryPromise) {
+    printerDiscoveryPromise = discoverReceiptPrinterStatusOnce(options)
+      .finally(() => { printerDiscoveryPromise = undefined; });
+  }
+  return printerDiscoveryPromise;
+}
+
+async function discoverReceiptPrinterStatusOnce(
+  options: { includeQzDiscovery?: boolean },
+): Promise<ReceiptPrinterDiscovery> {
   const osPrinters = await getOsPrinters();
-  const qzPrinters = options.includeQzDiscovery ? await discoverReceiptPrinters() : [];
+  const includeQzDiscovery = options.includeQzDiscovery ?? !window.smartPosDesktop;
+  const qzPrinters = includeQzDiscovery ? await discoverReceiptPrinters() : [];
+  let settings = await getReceiptPrinterSettings();
+  if (includeQzDiscovery && settings.printerName) {
+    let details: QzPrinterDetails[] = [];
+    if (settings.printerIdentity && !qzPrinters.includes(settings.printerName)) {
+      if (qzPrinters.length) details = await getQzPrinterDetails(qzPrinters);
+      settings = await resolveRenamedPrinter(qzPrinters, settings, details);
+    } else if (!settings.printerIdentity && qzPrinters.includes(settings.printerName)) {
+      details = await getQzPrinterDetails(qzPrinters);
+      settings = await updateSavedPrinterIdentity(settings.printerName, settings, details);
+    }
+  }
   const osByName = new Map(osPrinters.map((printer) => [printer.name, printer]));
   const osDefault = osPrinters.find((printer) => printer.isDefault)?.name;
   let defaultPrinterName = osDefault ?? "";
-  if (!osDefault && options.includeQzDiscovery) {
+  if (!osDefault && includeQzDiscovery) {
     try {
       const qz = await getConnectedQz();
       defaultPrinterName = await qz.printers.getDefault();
@@ -258,7 +453,7 @@ export async function discoverReceiptPrinterStatus(
   const printers = [...new Set([...osPrinters.map(({ name }) => name), ...qzPrinters])].map((name): ReceiptPrinterInfo => {
     const osPrinter = osByName.get(name);
     const { label, isConnected } = osPrinter ? getPrinterStatus(osPrinter.status) : {
-      label: "Available via QZ Tray",
+      label: "Connected",
       isConnected: true,
     };
     return {
@@ -270,12 +465,12 @@ export async function discoverReceiptPrinterStatus(
     };
   });
 
-  const savedPrinterName = await getSavedReceiptPrinter();
+  const savedPrinterName = settings.printerName || await getSavedReceiptPrinter();
   if (savedPrinterName && !printers.some((printer) => printer.name === savedPrinterName)) {
     printers.push({
       name: savedPrinterName,
       type: thermalPrinterName.test(savedPrinterName) ? "Thermal receipt printer" : "System printer",
-      status: "Offline",
+      status: "Disconnected",
       isConnected: false,
       isDefault: false,
     });
@@ -397,11 +592,17 @@ function getReceiptPaperHeightMm(receipt: SaleReceipt, paperWidthMm: 58 | 80): n
 export async function print80mmReceipt(receipt: SaleReceipt, printerName: string): Promise<void> {
   const qz = await getConnectedQz();
   const printers = await qz.printers.find();
-  const printer = printerName.trim();
-  if (!printer || !printers.includes(printer)) {
-    throw new Error("The selected receipt printer is unavailable. Check its connection or select another printer in Receipt Printer Settings.");
+  let printer = printerName.trim();
+  const savedSettings = await getReceiptPrinterSettings();
+  if (!printers.includes(printer) && savedSettings.printerName === printer && savedSettings.printerIdentity) {
+    const details = printers.length ? await getQzPrinterDetails(printers) : [];
+    const updatedSettings = await resolveRenamedPrinter(printers, savedSettings, details);
+    if (updatedSettings.printerName !== printer) printer = updatedSettings.printerName;
   }
-  const { paperWidthMm } = await getReceiptPrinterSettings();
+  if (!printer || !printers.includes(printer)) {
+    throw new Error(`The selected receipt printer "${printer || "unknown"}" is not in QZ Tray's current queue list. Refresh printers and select a currently available queue.`);
+  }
+  const { paperWidthMm } = savedSettings;
   const paperHeightMm = getReceiptPaperHeightMm(receipt, paperWidthMm);
   const config = qz.configs.create(printer, {
     margins: 0,

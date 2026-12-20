@@ -24,6 +24,23 @@ test("printer settings restore safe defaults and preserve supported choices", ()
   assert.equal(normalizePrinterSettings({ paperWidthMm: 99 }).paperWidthMm, 80);
 });
 
+test("printer settings preserve a verified physical-printer identity", () => {
+  assert.deepEqual(normalizePrinterSettings({
+    printerName: "XP-80C",
+    printerIdentity: { key: "portname", value: "USB005" },
+  }), {
+    printerName: "XP-80C",
+    printerIdentity: { key: "portname", value: "usb005" },
+    paperWidthMm: 80,
+    automaticDetection: true,
+    automaticReceiptPrinting: true,
+  });
+  assert.throws(() => normalizePrinterSettings({
+    printerName: "XP-80C",
+    printerIdentity: { key: "queueName", value: "XP-80C" },
+  }), /invalid printer identity/);
+});
+
 test("printer inventory parsing preserves hardware and queue driver metadata", () => {
   const inventory = parseWindowsPrinterInventory(JSON.stringify({
     devices: [{

@@ -9,6 +9,14 @@ const DEFAULT_PRINTER_SETTINGS = Object.freeze({
   automaticDetection: true,
   automaticReceiptPrinting: true,
 });
+const PRINTER_IDENTITY_KEYS = new Set([
+  "pnpdeviceid",
+  "hardwareid",
+  "deviceid",
+  "serialnumber",
+  "portname",
+  "port",
+]);
 
 const XP_A160H_DRIVER_URL = "https://v4.cecdn.yun300.cn/100001_2103235147/%E8%8A%AF%E7%83%A880%E7%B3%BB%E5%88%97%E9%A9%B1%E5%8A%A8%E7%B2%BE%E7%AE%80%E7%89%88V2.1R.exe";
 const XP_A160H_DRIVER_SHA256 = "14172A96C50F908BF337AD14D7A4F4B3C5B2760354B0DBCBBC8E77658D807C7D";
@@ -88,12 +96,22 @@ $drivers = @(
 
 function normalizePrinterSettings(value = {}) {
   const settings = value && typeof value === "object" ? value : {};
-  return {
+  const result = {
     printerName: typeof settings.printerName === "string" ? settings.printerName.trim() : "",
     paperWidthMm: settings.paperWidthMm === 58 ? 58 : 80,
     automaticDetection: settings.automaticDetection !== false,
     automaticReceiptPrinting: settings.automaticReceiptPrinting !== false,
   };
+  if (settings.printerIdentity !== undefined) {
+    const identity = settings.printerIdentity;
+    if (!identity || typeof identity !== "object" || Array.isArray(identity)
+      || !PRINTER_IDENTITY_KEYS.has(identity.key)
+      || typeof identity.value !== "string" || !identity.value.trim() || identity.value.length > 512) {
+      throw new Error("Printer settings contain an invalid printer identity.");
+    }
+    result.printerIdentity = { key: identity.key, value: identity.value.trim().toLowerCase() };
+  }
+  return result;
 }
 
 function normalizeInventoryRecord(value, fields) {

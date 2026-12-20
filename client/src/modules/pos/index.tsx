@@ -9,6 +9,7 @@ import { api, getErrorMessage, type Product, type User } from "../../api";
 import {
   discoverReceiptPrinterStatus,
   getReceiptPrinterSettings,
+  onQzTrayConnectionChange,
   print80mmReceipt,
   saveReceiptPrinter,
   type SaleReceipt,
@@ -382,6 +383,11 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
   const [availableReceiptPrinters, setAvailableReceiptPrinters] = useState<string[]>([]);
   const [receiptPrinterLoading, setReceiptPrinterLoading] = useState(false);
   const [receiptPrinterError, setReceiptPrinterError] = useState("");
+  const [printerDiscoveryStatus, setPrinterDiscoveryStatus] = useState<"Connected" | "Disconnected" | "Detecting" | "Ready" | "Error">("Detecting");
+  const receiptPrinterOpenRef = useRef(receiptPrinterOpen);
+  const receiptPrinterNameRef = useRef(receiptPrinterName);
+  receiptPrinterOpenRef.current = receiptPrinterOpen;
+  receiptPrinterNameRef.current = receiptPrinterName;
   const [receiptPrintJobs, setReceiptPrintJobs] = useState<ReceiptPrintJob[]>([]);
   const [transactionHistoryOpen, setTransactionHistoryOpen] = useState(false);
   const [transactionSearch, setTransactionSearch] = useState("");
@@ -683,34 +689,70 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
   });
   const refreshReceiptPrinters = async () => {
     setReceiptPrinterLoading(true);
+    setPrinterDiscoveryStatus("Detecting");
     setReceiptPrinterError("");
     try {
       const current = await discoverReceiptPrinterStatus({ includeQzDiscovery: !window.smartPosDesktop });
-      const names = current.printers.map(({ name }) => name);
+      const names = current.printers.filter(({ isConnected }) => isConnected).map(({ name }) => name);
       setAvailableReceiptPrinters(names);
       setReceiptPrinterName(current.selectedPrinterName);
       setReceiptPrinterDraft(current.selectedPrinterName);
+      const selected = current.printers.find(({ name }) => name === current.selectedPrinterName);
+      setPrinterDiscoveryStatus(selected
+        ? selected.status === "Ready" ? "Ready" : selected.isConnected ? "Connected" : "Disconnected"
+        : "Disconnected");
     } catch (error) {
+      setPrinterDiscoveryStatus("Error");
+      if (!window.smartPosDesktop) setAvailableReceiptPrinters([]);
       setReceiptPrinterError(getErrorMessage(error));
     } finally {
       setReceiptPrinterLoading(false);
     }
   };
   useEffect(() => {
+    let active = true;
+    let refreshing = false;
     const refreshPrinterState = async () => {
+      if (refreshing) return;
+      refreshing = true;
+      if (receiptPrinterOpenRef.current) setPrinterDiscoveryStatus("Detecting");
       try {
         const current = await discoverReceiptPrinterStatus();
-        setAvailableReceiptPrinters(current.printers.map(({ name }) => name));
+        if (!active) return;
+        setAvailableReceiptPrinters(current.printers.filter(({ isConnected }) => isConnected).map(({ name }) => name));
+        const previousSelectedPrinterName = receiptPrinterNameRef.current;
         setReceiptPrinterName(current.selectedPrinterName);
-        setReceiptPrinterDraft(current.selectedPrinterName);
+        setReceiptPrinterDraft((draft) => !receiptPrinterOpenRef.current || draft === previousSelectedPrinterName
+          ? current.selectedPrinterName
+          : draft);
+        const selected = current.printers.find(({ name }) => name === current.selectedPrinterName);
+        setPrinterDiscoveryStatus(selected
+          ? selected.status === "Ready" ? "Ready" : selected.isConnected ? "Connected" : "Disconnected"
+          : "Disconnected");
         setReceiptPrinterError("");
       } catch (error) {
+        if (!active) return;
+        setPrinterDiscoveryStatus("Error");
         setReceiptPrinterError(getErrorMessage(error));
+      } finally {
+        refreshing = false;
       }
     };
     void refreshPrinterState();
+    const refreshInterval = window.setInterval(() => void refreshPrinterState(), 5_000);
+    const stopQzListening = window.smartPosDesktop ? undefined : onQzTrayConnectionChange((connected) => {
+      if (!connected) {
+        setPrinterDiscoveryStatus("Disconnected");
+        setAvailableReceiptPrinters([]);
+        return;
+      }
+      void refreshPrinterState();
+    });
     const stopListening = window.smartPosDesktop?.onPrintersChanged(() => void refreshPrinterState());
     return () => {
+      active = false;
+      window.clearInterval(refreshInterval);
+      stopQzListening?.();
       stopListening?.();
     };
   }, []);
@@ -1938,17 +1980,19 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
               disabled={receiptPrinterLoading}
             >
               <option value="">Select a printer</option>
+              {receiptPrinterDraft && !availableReceiptPrinters.includes(receiptPrinterDraft)
+                && <option value={receiptPrinterDraft} disabled>{receiptPrinterDraft} (Disconnected)</option>}
               {availableReceiptPrinters.map((printer) => <option key={printer} value={printer}>{printer}</option>)}
             </select>
           </label>
           <div className="receipt-printer-connection" role="status">
             {receiptPrinterLoading
-              ? "Checking installed printers…"
+              ? "Detecting printers…"
               : availableReceiptPrinters.length
-                ? `${window.smartPosDesktop ? "System" : "QZ Tray"} printer list · ${availableReceiptPrinters.length} printer(s) detected`
+                ? `${printerDiscoveryStatus} · ${window.smartPosDesktop ? "System" : "QZ Tray"} printer list · ${availableReceiptPrinters.length} printer(s) detected`
                 : window.smartPosDesktop
-                  ? "No installed printer queue found. Verify the Windows driver."
-                  : "No printer list available. Make sure QZ Tray is installed and running."}
+                  ? `${printerDiscoveryStatus} · No installed printer queue found. Verify the Windows driver.`
+                  : `${printerDiscoveryStatus} · No printer list available. Make sure QZ Tray is installed and running.`}
           </div>
           {receiptPrinterError && <div className="mpesa-modal-notice" role="alert">{receiptPrinterError}</div>}
           <div className="pos-confirm-actions">
