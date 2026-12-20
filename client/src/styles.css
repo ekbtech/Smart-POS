@@ -1685,6 +1685,7 @@ button.inventory-metric:hover, button.inventory-metric.selected { border-color: 
 .receipt-printer-connection { padding: 10px; border-radius: 5px; background: #f2f7f3; color: #53705c; font-size: 10px; line-height: 1.5; }
 .receipt-print-banner { position: fixed; right: 16px; bottom: 48px; z-index: 105; width: min(460px, calc(100vw - 32px)); display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 1px solid #cfe1d1; border-radius: 7px; background: #f2faf3; padding: 12px 14px; color: #31583d; box-shadow: 0 8px 26px rgb(15 35 22 / 16%); font-size: 11px; line-height: 1.5; }
 .receipt-print-banner.receipt-print-failed { border-color: #ebd0ce; background: #fff5f4; color: #9c3d36; }
+.receipt-print-banner.receipt-print-submitted { border-color: #e8ddb9; background: #fffaf0; color: #78602d; }
 .receipt-print-banner button { flex: 0 0 auto; min-height: 34px; border: 0; border-radius: 4px; background: #17633a; padding: 0 12px; color: #fff; font-size: 10px; font-weight: 700; cursor: pointer; }
 .receipt-print-failed button { background: #a53d3d; }
 .receipt-print-banner button:disabled { opacity: .55; cursor: not-allowed; }

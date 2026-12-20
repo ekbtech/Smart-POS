@@ -29,7 +29,7 @@ type PosCustomer = { id: number; name: string; phone: string | null };
 type ReceiptPrintJob = {
   saleId: number;
   receiptNumber: string;
-  status: "printing" | "failed" | "printed" | "skipped";
+  status: "printing" | "failed" | "submitted" | "skipped";
   error?: string;
 };
 
@@ -715,7 +715,7 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
     };
   }, []);
   async function runReceiptPrint(saleId: number, receiptNumber: string, force = false): Promise<void> {
-    if (receiptPrintsInFlightRef.current.has(saleId) || receiptPrintsSentRef.current.has(saleId)) return;
+    if (receiptPrintsInFlightRef.current.has(saleId) || (!force && receiptPrintsSentRef.current.has(saleId))) return;
     receiptPrintsInFlightRef.current.add(saleId);
     try {
       const printerSettings = await getReceiptPrinterSettings();
@@ -738,11 +738,8 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
       await print80mmReceipt(receipt, printer);
       receiptPrintsSentRef.current.add(saleId);
       setReceiptPrintJobs((jobs) => jobs.map((job) =>
-        job.saleId === saleId ? { ...job, status: "printed", error: undefined } : job));
-      setToast(`Sale ${receiptNumber} completed. Receipt sent to ${printer}.`);
-      window.setTimeout(() => {
-        setReceiptPrintJobs((jobs) => jobs.filter((job) => job.saleId !== saleId || job.status !== "printed"));
-      }, 8_000);
+        job.saleId === saleId ? { ...job, status: "submitted", error: undefined } : job));
+      setToast(`Sale ${receiptNumber} completed. Print request submitted to ${printer}; confirm the receipt printed.`);
     } catch (error) {
       setReceiptPrintJobs((jobs) => jobs.map((job) =>
         job.saleId === saleId ? { ...job, status: "failed", error: getErrorMessage(error) } : job));
@@ -1917,16 +1914,16 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
       >
         <span>        {job.status === "printing"
           ? `Sale ${job.receiptNumber} is saved. Sending its receipt to the printer…`
-          : job.status === "printed"
-            ? `Receipt ${job.receiptNumber} sent to the printer.`
+          : job.status === "submitted"
+            ? `Receipt ${job.receiptNumber} was submitted to QZ Tray. Confirm it printed; if not, retry below.`
             : job.status === "skipped"
               ? `Sale ${job.receiptNumber} is saved. Automatic receipt printing is disabled.`
               : `Sale ${job.receiptNumber} is saved, but printing failed: ${job.error}`}</span>
-        {(job.status === "failed" || job.status === "skipped") && <button
+        {(job.status === "failed" || job.status === "skipped" || job.status === "submitted") && <button
           type="button"
           disabled={receiptPrintsInFlightRef.current.has(job.saleId)}
           onClick={() => void runReceiptPrint(job.saleId, job.receiptNumber, true)}
-        >{job.status === "failed" ? "Retry receipt" : "Print receipt"}</button>}
+        >{job.status === "failed" || job.status === "submitted" ? "Retry receipt" : "Print receipt"}</button>}
       </div>)}
       {receiptPrinterOpen && <div className="pos-confirm-screen pos-payment-modal-overlay" role="dialog" aria-modal="true" aria-labelledby="receipt-printer-title">
         <section className="pos-payment-dialog receipt-printer-dialog">
