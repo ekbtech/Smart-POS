@@ -18,6 +18,17 @@ const DRIVER_DOWNLOAD_REFERER = "https://www.xprinter.net/companyfile/11/";
 
 const WINDOWS_INVENTORY_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
+$jobs = @(
+  Get-CimInstance -ClassName Win32_PrintJob -Property Name,Status,StatusMask -ErrorAction Stop |
+    ForEach-Object {
+      $separator = $_.Name.LastIndexOf(',')
+      [pscustomobject]@{
+        printerName = if ($separator -gt 0) { $_.Name.Substring(0, $separator).Trim() } else { [string]$_.Name }
+        status = [string]$_.Status
+        statusMask = [int]$_.StatusMask
+      }
+    }
+)
 $devices = @(
   Get-CimInstance -ClassName Win32_PnPEntity -Filter "PNPDeviceID LIKE 'USB%'" -Property Name,Manufacturer,PNPDeviceID,HardwareID,Status,ConfigManagerErrorCode -ErrorAction Stop |
     Where-Object {
@@ -40,21 +51,29 @@ $devices = @(
     }
 )
 $queues = @(
-  Get-CimInstance -ClassName Win32_Printer -Property Name,DriverName,PortName,PrinterStatus,WorkOffline -ErrorAction Stop |
+  Get-CimInstance -ClassName Win32_Printer -Property Name,DriverName,PortName,PrinterStatus,ExtendedPrinterStatus,DetectedErrorState,WorkOffline,Default,PNPDeviceID -ErrorAction Stop |
     Where-Object { $_.Name } |
     ForEach-Object {
+      $printerName = [string]$_.Name
       [pscustomobject]@{
-        name = [string]$_.Name
+        name = $printerName
         driverName = [string]$_.DriverName
         portName = [string]$_.PortName
-        printerStatus = [int]$_.PrinterStatus
+        printerStatus = if ($null -ne $_.PrinterStatus) { [int]$_.PrinterStatus } else { $null }
+        extendedPrinterStatus = if ($null -ne $_.ExtendedPrinterStatus) { [int]$_.ExtendedPrinterStatus } else { $null }
+        detectedErrorState = if ($null -ne $_.DetectedErrorState) { [int]$_.DetectedErrorState } else { $null }
         workOffline = [bool]$_.WorkOffline
+        isDefault = [bool]$_.Default
+        pnpDeviceId = [string]$_.PNPDeviceID
+        jobs = @($jobs | Where-Object { $_.printerName -eq $printerName } | ForEach-Object {
+          [pscustomobject]@{ status = $_.status; statusMask = $_.statusMask }
+        })
       }
     }
 )
 $drivers = @(
   Get-CimInstance -ClassName Win32_PrinterDriver -Property Name,DriverPath,SupportedPlatform,Version -ErrorAction Stop |
-    Where-Object { $_.Name -match '(?i)xprinter|xp-a160h' } |
+    Where-Object { $_.Name -match '(?i)xprinter|xp[- ]?80c|xp-a160h' } |
     ForEach-Object {
       [pscustomobject]@{
         name = [string]$_.Name
@@ -101,6 +120,14 @@ function normalizeInventoryRecord(value, fields) {
       result[field] = item ?? null;
     } else if (type === "boolean") {
       result[field] = item === true;
+    } else if (type === "jobs") {
+      if (item !== undefined && item !== null && !Array.isArray(item)) {
+        throw new Error(`Windows returned an invalid printer inventory field: ${field}.`);
+      }
+      result[field] = (item ?? []).map((job) => normalizeInventoryRecord(job, {
+        status: "string",
+        statusMask: "number-or-null",
+      }));
     }
   }
   return result;
@@ -130,7 +157,12 @@ function parseWindowsPrinterInventory(output) {
     driverName: "string",
     portName: "string",
     printerStatus: "number-or-null",
+    extendedPrinterStatus: "number-or-null",
+    detectedErrorState: "number-or-null",
     workOffline: "boolean",
+    isDefault: "boolean",
+    pnpDeviceId: "string",
+    jobs: "jobs",
   })) : [];
   const drivers = Array.isArray(parsed.drivers) ? parsed.drivers.map((driver) => normalizeInventoryRecord(driver, {
     name: "string",
@@ -141,8 +173,51 @@ function parseWindowsPrinterInventory(output) {
   return { devices, queues, drivers };
 }
 
+function getPrinterLiveStatus(queue) {
+  const jobs = Array.isArray(queue?.jobs) ? queue.jobs : [];
+  const jobHas = (flag) => jobs.some((job) => Number.isInteger(job.statusMask) && (job.statusMask & flag) !== 0);
+  const jobHasText = (pattern) => jobs.some((job) => pattern.test(job.status));
+  const printerStatus = queue?.printerStatus;
+  const extendedStatus = queue?.extendedPrinterStatus;
+  const errorState = queue?.detectedErrorState;
+
+  if (queue?.workOffline || printerStatus === 7 || extendedStatus === 7 || errorState === 9 || jobHas(32)) {
+    return { label: "Offline", isConnected: false };
+  }
+  if (extendedStatus === 11 || jobHas(0x8000) || jobHasText(/paper.?jam/i)) {
+    return { label: "Paper Jam", isConnected: true };
+  }
+  if (extendedStatus === 12 || errorState === 4 || jobHas(64) || jobHasText(/paper.?out/i)) {
+    return { label: "Paper Out", isConnected: true };
+  }
+  if (errorState >= 5 || printerStatus === 6 || extendedStatus === 6 || jobHas(2) || jobHasText(/error|intervention/i)) {
+    return { label: "Error", isConnected: true };
+  }
+  if (printerStatus === 4 || extendedStatus === 4 || jobHas(16) || jobHasText(/printing/i)) {
+    return { label: "Printing", isConnected: true };
+  }
+  if (jobs.length > 0 || printerStatus === 5 || extendedStatus === 5 || jobHas(8) || jobHasText(/spooling|paused/i)) {
+    return { label: "Busy", isConnected: true };
+  }
+  if (printerStatus === 3 || extendedStatus === 3) {
+    return { label: "Connected - Idle", isConnected: true };
+  }
+  return { label: "Status unavailable", isConnected: false };
+}
+
+function getPrinterConnectionType(portName) {
+  const port = typeof portName === "string" ? portName.trim() : "";
+  if (/^USB/i.test(port)) return "USB";
+  if (/^COM\d+:/i.test(port)) return "Serial / COM";
+  if (/^(WSD-|IP_|TCP|Standard TCP)/i.test(port)) return "Network";
+  if (/^(FILE:|NUL:|PORTPROMPT:)/i.test(port)) return "Virtual";
+  return port ? "Other" : "Unknown";
+}
+
 function queryWindowsPrinterInventory(platform = process.platform) {
-  if (platform !== "win32") return Promise.resolve({ devices: [], queues: [], drivers: [] });
+  if (platform !== "win32") {
+    return Promise.resolve({ devices: [], queues: [], drivers: [], sampledAt: new Date().toISOString() });
+  }
   const encodedScript = Buffer.from(WINDOWS_INVENTORY_SCRIPT, "utf16le").toString("base64");
   return new Promise((resolve, reject) => {
     execFile("powershell.exe", [
@@ -163,7 +238,7 @@ function queryWindowsPrinterInventory(platform = process.platform) {
         return;
       }
       try {
-        resolve(parseWindowsPrinterInventory(stdout));
+        resolve({ ...parseWindowsPrinterInventory(stdout), sampledAt: new Date().toISOString() });
       } catch (parseError) {
         reject(parseError);
       }
@@ -268,6 +343,8 @@ module.exports = {
   DEFAULT_PRINTER_SETTINGS,
   normalizePrinterSettings,
   parseWindowsPrinterInventory,
+  getPrinterLiveStatus,
+  getPrinterConnectionType,
   queryWindowsPrinterInventory,
   XP_A160H_DRIVER_URL,
   DRIVER_DOWNLOAD_REFERER,

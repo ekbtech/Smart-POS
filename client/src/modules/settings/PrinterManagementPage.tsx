@@ -30,6 +30,7 @@ export function PrinterManagementPage() {
   });
   const [inventory, setInventory] = useState<WindowsPrinterInventory>({ devices: [], queues: [], drivers: [] });
   const [installingDriver, setInstallingDriver] = useState(false);
+  const [lastRefresh, setLastRefresh] = useState<Date | null>(null);
 
   const refresh = useCallback(async (discoverQz = false, loadUsbInventory = true) => {
     try {
@@ -39,9 +40,12 @@ export function PrinterManagementPage() {
       setDiscovery(current);
       setSettings(await getReceiptPrinterSettings());
       if (window.smartPosDesktop && loadUsbInventory) {
-        setInventory(await window.smartPosDesktop.getPrinterInventory());
+        const nextInventory = await window.smartPosDesktop.getPrinterInventory();
+        setInventory(nextInventory);
+        setLastRefresh(nextInventory.sampledAt ? new Date(nextInventory.sampledAt) : new Date());
       } else {
         if (!window.smartPosDesktop) setInventory({ devices: [], queues: [], drivers: [] });
+        setLastRefresh(new Date());
       }
       setError("");
     } catch (reason) {
@@ -53,11 +57,14 @@ export function PrinterManagementPage() {
 
   useEffect(() => {
     void refresh();
+    const liveRefresh = window.setInterval(() => void refresh(false, true), 5_000);
     const stopListening = window.smartPosDesktop?.onPrintersChanged((snapshot) => {
       setInventory(snapshot.inventory);
+      setLastRefresh(snapshot.inventory.sampledAt ? new Date(snapshot.inventory.sampledAt) : new Date());
       void refresh(false, false);
     });
     return () => {
+      window.clearInterval(liveRefresh);
       stopListening?.();
     };
   }, [refresh]);
@@ -131,6 +138,21 @@ export function PrinterManagementPage() {
     }
   };
 
+  const getQueueStatus = (queue: WindowsPrinterInventory["queues"][number]) => {
+    if (queue.liveStatus) return queue.liveStatus;
+    if (queue.workOffline) return "Offline";
+    return "Status unavailable";
+  };
+  const getStatusColor = (status: string) => {
+    if (status === "Printing") return "printing";
+    if (status === "Busy") return "busy";
+    if (status === "Error") return "error";
+    if (status === "Offline") return "offline";
+    if (status === "Paper Out" || status === "Paper Jam") return "paper";
+    if (status === "Connected - Idle") return "connected";
+    return "unknown";
+  };
+
   const selectedPrinter = discovery.printers.find(({ name }) => name === discovery.selectedPrinterName);
   const installedXprinterDriver = inventory.drivers.find((driver) => /xprinter|xp-a160h/i.test(driver.name));
   const xprinterUsbDetected = inventory.devices.some((device) => /xprinter/i.test(device.name));
@@ -141,7 +163,7 @@ export function PrinterManagementPage() {
     <div className="page-heading">
       <div><div className="eyebrow"><span className="eyebrow-dot" /> LOCAL POS DEVICE</div><h1>Printer management</h1></div>
       <button type="button" className="button button-light" onClick={() => void refresh(true)} disabled={loading}>
-        <RefreshCw size={16} /> {loading ? "Detecting…" : window.smartPosDesktop ? "Refresh" : "Discover printers"}
+        <RefreshCw size={16} /> {loading ? "Refreshing…" : "Refresh Printers"}
       </button>
     </div>
     <section className="panel" aria-labelledby="receipt-printer-heading">
@@ -188,7 +210,7 @@ export function PrinterManagementPage() {
         <label className="printer-setting-toggle">
           <input type="checkbox" checked={settings.automaticDetection}
             onChange={(event) => void updateSetting({ automaticDetection: event.target.checked })} />
-          Automatically detect and select available printers
+          Automatically detect newly installed printers
         </label>
         <label className="printer-setting-toggle">
           <input type="checkbox" checked={settings.automaticReceiptPrinting}
@@ -221,12 +243,20 @@ export function PrinterManagementPage() {
           </table></div>
           : <p role="status">No matching USB printer device was detected. Printer queues connected over network or COM may still appear above.</p>}
         <h3>Installed Windows printer queues</h3>
+        <div className="printer-refresh-meta" role="status">
+          <span>{lastRefresh ? `Last successful refresh: ${lastRefresh.toLocaleTimeString("en-KE")}` : "Waiting for first printer refresh"}</span>
+          <span>Live refresh every 5 seconds</span>
+        </div>
         {inventory.queues.length
           ? <div className="product-table-wrap"><table className="product-table">
-            <thead><tr><th>Queue</th><th>Installed print driver</th><th>Port</th><th>Windows status</th></tr></thead>
-            <tbody>{inventory.queues.map((queue) => <tr key={queue.name}>
-              <td>{queue.name}</td><td>{queue.driverName || "Not reported"}</td><td>{queue.portName || "Not reported"}</td>
-              <td>{queue.workOffline ? "Offline" : `Printer status ${queue.printerStatus ?? "unknown"}`}</td>
+            <thead><tr><th>Printer</th><th>Connection type</th><th>Installed print driver</th><th>Port</th><th>Live status</th><th>POS default</th></tr></thead>
+            <tbody>{inventory.queues.map((queue) => <tr key={queue.name} className={queue.name === discovery.selectedPrinterName ? "printer-selected-row" : ""}>
+              <td><strong>{queue.name}</strong></td>
+              <td>{queue.connectionType ?? "Unknown"}</td>
+              <td>{queue.driverName || "Not reported"}</td>
+              <td>{queue.portName || "Not reported"}</td>
+              <td><span className={`printer-status-badge printer-status-${getStatusColor(getQueueStatus(queue))}`}>{getQueueStatus(queue)}</span></td>
+              <td>{queue.name === discovery.selectedPrinterName ? "Yes" : "No"}</td>
             </tr>)}</tbody>
           </table></div>
           : <p role="status">Windows did not report any installed printer queues.</p>}

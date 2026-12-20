@@ -6,6 +6,8 @@ const {
   DEFAULT_PRINTER_SETTINGS,
   DRIVER_DOWNLOAD_REFERER,
   MAX_DRIVER_PACKAGE_BYTES,
+  getPrinterLiveStatus,
+  getPrinterConnectionType,
   normalizePrinterSettings,
   queryWindowsPrinterInventory,
   runVerifiedXpA160hInstaller,
@@ -62,7 +64,20 @@ async function listPrinters() {
 
 function getWindowsPrinterInventory() {
   if (!inventoryQueryPromise) {
-    inventoryQueryPromise = queryWindowsPrinterInventory().finally(() => { inventoryQueryPromise = undefined; });
+    inventoryQueryPromise = queryWindowsPrinterInventory()
+      .then((inventory) => ({
+        ...inventory,
+        queues: inventory.queues.map((queue) => {
+          const liveStatus = getPrinterLiveStatus(queue);
+          return {
+            ...queue,
+            connectionType: getPrinterConnectionType(queue.portName),
+            liveStatus: liveStatus.label,
+            isConnected: liveStatus.isConnected,
+          };
+        }),
+      }))
+      .finally(() => { inventoryQueryPromise = undefined; });
   }
   return inventoryQueryPromise;
 }
@@ -205,7 +220,7 @@ async function watchPrinterChanges() {
   printerWatchPromise = (async () => {
     const printers = await listPrinters();
     const preferences = await getPreferences();
-    if (preferences.automaticDetection && Date.now() - lastInventoryCheck >= 30_000) {
+    if (preferences.automaticDetection && Date.now() - lastInventoryCheck >= 5_000) {
       lastInventoryCheck = Date.now();
       cachedPrinterInventory = await getWindowsPrinterInventory();
     } else if (!preferences.automaticDetection) {
@@ -268,7 +283,7 @@ async function createWindow() {
     await mainWindow.loadURL(url);
   }
   await watchPrinterChanges();
-  if (!printerPoll) printerPoll = setInterval(() => void watchPrinterChanges(), 10_000);
+  if (!printerPoll) printerPoll = setInterval(() => void watchPrinterChanges(), 5_000);
 }
 
 app.whenReady().then(async () => {

@@ -76,7 +76,15 @@ export type WindowsPrinterQueue = {
   driverName: string;
   portName: string;
   printerStatus: number | null;
+  extendedPrinterStatus: number | null;
+  detectedErrorState: number | null;
   workOffline: boolean;
+  isDefault: boolean;
+  pnpDeviceId: string;
+  jobs: Array<{ status: string; statusMask: number | null }>;
+  connectionType?: string;
+  liveStatus?: string;
+  isConnected?: boolean;
 };
 
 export type WindowsPrinterDriver = {
@@ -90,6 +98,7 @@ export type WindowsPrinterInventory = {
   devices: WindowsUsbPrinterDevice[];
   queues: WindowsPrinterQueue[];
   drivers: WindowsPrinterDriver[];
+  sampledAt?: string;
 };
 
 export type WindowsPrinterChangeSnapshot = {
@@ -266,26 +275,20 @@ export async function discoverReceiptPrinterStatus(
     printers.push({
       name: savedPrinterName,
       type: thermalPrinterName.test(savedPrinterName) ? "Thermal receipt printer" : "System printer",
-      status: options.includeQzDiscovery ? "Disconnected" : "Not checked",
+      status: "Offline",
       isConnected: false,
       isDefault: false,
     });
   }
-  const selectedIsConnected = printers.some((printer) => printer.name === savedPrinterName && printer.isConnected);
-  const thermalDefault = printers.find((printer) => printer.isDefault
-    && printer.type === "Thermal receipt printer" && printer.isConnected);
-  const availableThermal = printers.find((printer) => printer.type === "Thermal receipt printer" && printer.isConnected);
-  const availableDefault = printers.find((printer) => printer.isDefault && printer.isConnected);
-  const settings = await getReceiptPrinterSettings();
-  const detectedPrinterName = thermalDefault?.name ?? availableThermal?.name ?? availableDefault?.name
-    ?? printers.find((printer) => printer.isConnected)?.name ?? savedPrinterName;
-  const selectedPrinterName = selectedIsConnected
-    ? savedPrinterName
-    : settings.automaticDetection ? detectedPrinterName : savedPrinterName;
-
-  if (selectedPrinterName && selectedPrinterName !== savedPrinterName
-    && printers.some((printer) => printer.name === selectedPrinterName && printer.isConnected)) {
-    await saveReceiptPrinter(selectedPrinterName);
+  let selectedPrinterName = savedPrinterName;
+  if (!selectedPrinterName) {
+    const thermalDefault = printers.find((printer) => printer.isDefault
+      && printer.type === "Thermal receipt printer" && printer.isConnected);
+    const availableThermal = printers.find((printer) => printer.type === "Thermal receipt printer" && printer.isConnected);
+    const availableDefault = printers.find((printer) => printer.isDefault && printer.isConnected);
+    selectedPrinterName = thermalDefault?.name ?? availableThermal?.name ?? availableDefault?.name
+      ?? printers.find((printer) => printer.isConnected)?.name ?? "";
+    if (selectedPrinterName) await saveReceiptPrinter(selectedPrinterName);
   }
   return { printers, defaultPrinterName, selectedPrinterName };
 }
@@ -378,6 +381,19 @@ ${cashReceived}
 </main></body></html>`;
 }
 
+function getReceiptPaperHeightMm(receipt: SaleReceipt, paperWidthMm: 58 | 80): number {
+  const charactersPerLine = paperWidthMm === 58 ? 30 : 44;
+  const linesFor = (value: string | null | undefined) => Math.max(1, Math.ceil((value ?? "").length / charactersPerLine));
+  const headerLines = linesFor(receipt.business.name) + linesFor(receipt.business.address) + linesFor(receipt.business.phone);
+  const metadataLines = 3 + Number(Boolean(receipt.sale.customer));
+  const itemLines = receipt.items.reduce((total, item) => total + linesFor(item.name), 0);
+  const paymentLines = receipt.payments.filter((payment) => payment.status === "completed").length;
+  const cashLine = Number(receipt.sale.cashReceived !== null);
+  const height = 68 + headerLines * 4 + metadataLines * 4 + receipt.items.length * 4
+    + itemLines * 3.5 + 16 + (paymentLines + cashLine + 2) * 4 + 8;
+  return Math.ceil(height);
+}
+
 export async function print80mmReceipt(receipt: SaleReceipt, printerName: string): Promise<void> {
   const qz = await getConnectedQz();
   const printers = await qz.printers.find();
@@ -386,19 +402,21 @@ export async function print80mmReceipt(receipt: SaleReceipt, printerName: string
     throw new Error("The selected receipt printer is unavailable. Check its connection or select another printer in Receipt Printer Settings.");
   }
   const { paperWidthMm } = await getReceiptPrinterSettings();
+  const paperHeightMm = getReceiptPaperHeightMm(receipt, paperWidthMm);
   const config = qz.configs.create(printer, {
     margins: 0,
     orientation: "portrait",
     scaleContent: false,
     colorType: "blackwhite",
     units: "mm",
+    size: { width: paperWidthMm, height: paperHeightMm, custom: true },
   });
   await qz.print(config, [{
     type: "pixel",
     format: "html",
     flavor: "plain",
     data: build80mmReceiptHtml(receipt, paperWidthMm),
-    options: { pageWidth: paperWidthMm / 25.4 },
+    options: { pageWidth: paperWidthMm, pageHeight: paperHeightMm },
   }]);
 }
 

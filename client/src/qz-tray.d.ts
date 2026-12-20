@@ -26,6 +26,7 @@ declare module "qz-tray" {
         scaleContent: boolean;
         colorType: "blackwhite";
         units: "mm";
+        size: { width: number; height: number; custom: boolean };
       }): unknown;
     };
     print(config: unknown, data: Array<{
@@ -33,7 +34,7 @@ declare module "qz-tray" {
       format: "html";
       flavor: "plain";
       data: string;
-      options: { pageWidth: number };
+      options: { pageWidth: number; pageHeight: number };
     }>): Promise<void>;
   }
 

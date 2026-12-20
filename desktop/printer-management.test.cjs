@@ -2,6 +2,8 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
   DEFAULT_PRINTER_SETTINGS,
+  getPrinterLiveStatus,
+  getPrinterConnectionType,
   normalizePrinterSettings,
   parseWindowsPrinterInventory,
 } = require("./printer-management.cjs");
@@ -63,4 +65,43 @@ test("printer inventory parsing rejects malformed records", () => {
     devices: [{ name: 7 }],
     queues: [],
   })), /invalid printer inventory field: name/);
+});
+
+test("live printer status uses verified Windows spooler fields", () => {
+  assert.deepEqual(getPrinterLiveStatus({
+    workOffline: false,
+    printerStatus: 3,
+    extendedPrinterStatus: 3,
+    detectedErrorState: 2,
+    jobs: [],
+  }), { label: "Connected - Idle", isConnected: true });
+  assert.deepEqual(getPrinterLiveStatus({
+    workOffline: true,
+    printerStatus: 7,
+    extendedPrinterStatus: 7,
+    detectedErrorState: 7,
+    jobs: [],
+  }), { label: "Offline", isConnected: false });
+  assert.deepEqual(getPrinterLiveStatus({
+    workOffline: false,
+    printerStatus: 3,
+    extendedPrinterStatus: 12,
+    detectedErrorState: 4,
+    jobs: [],
+  }), { label: "Paper Out", isConnected: true });
+  assert.deepEqual(getPrinterLiveStatus({
+    workOffline: false,
+    printerStatus: 3,
+    extendedPrinterStatus: 3,
+    detectedErrorState: 2,
+    jobs: [{ status: "Printing", statusMask: 16 }],
+  }), { label: "Printing", isConnected: true });
+});
+
+test("printer connection type identifies USB, COM and network ports", () => {
+  assert.equal(getPrinterConnectionType("USB005"), "USB");
+  assert.equal(getPrinterConnectionType("COM3:"), "Serial / COM");
+  assert.equal(getPrinterConnectionType("WSD-1234"), "Network");
+  assert.equal(getPrinterConnectionType("PORTPROMPT:"), "Virtual");
+  assert.equal(getPrinterConnectionType(""), "Unknown");
 });
