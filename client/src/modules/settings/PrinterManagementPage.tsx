@@ -18,7 +18,7 @@ import {
   type WindowsPrinterInventory,
 } from "../../thermal-printer";
 
-const emptyInventory: WindowsPrinterInventory = { devices: [], queues: [], drivers: [] };
+const emptyInventory: WindowsPrinterInventory = { devices: [], queues: [], drivers: [], warnings: [] };
 const defaultSettings: ReceiptPrinterSettings = {
   printerName: "",
   printerRoles: { receipt: { printerName: "" }, invoice: { printerName: "" } },
@@ -287,7 +287,7 @@ export function PrinterManagementPage() {
               <td><code>{printerIdentityLabel(printer)}</code></td>
               <td>{printer.name}</td>
               <td><span className={`printer-status-badge printer-status-${statusColor(printer.status)}`}>{printer.status}</span></td>
-              <td>{printer.isDefault ? "Yes" : "No"}</td>
+              <td>{printer.isDefault === null ? "Unknown" : printer.isDefault ? "Yes" : "No"}</td>
               <td>{printer.roles.includes(role) ? "Yes" : "No"}</td>
               <td>{printer.lastDetectedAt ? new Date(printer.lastDetectedAt).toLocaleTimeString("en-KE") : "Unavailable"}</td>
               <td><div className="row-actions">

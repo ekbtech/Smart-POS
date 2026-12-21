@@ -61,13 +61,18 @@ export type WindowsUsbPrinterDevice = {
 export type WindowsPrinterQueue = {
   name: string;
   driverName: string;
+  manufacturer: string;
   portName: string;
   printerStatus: number | null;
   extendedPrinterStatus: number | null;
   detectedErrorState: number | null;
-  workOffline: boolean;
-  isDefault: boolean;
+  workOffline: boolean | null;
+  isDefault: boolean | null;
   pnpDeviceId: string;
+  shared: boolean;
+  shareName: string;
+  computerName: string;
+  spoolerType: string;
   jobs: Array<{ status: string; statusMask: number | null }>;
   connectionType: string;
   liveStatus: string;
@@ -78,6 +83,7 @@ export type WindowsPrinterQueue = {
 
 export type WindowsPrinterDriver = {
   name: string;
+  manufacturer: string;
   driverPath: string;
   platform: string;
   version: number | null;
@@ -87,6 +93,7 @@ export type WindowsPrinterInventory = {
   devices: WindowsUsbPrinterDevice[];
   queues: WindowsPrinterQueue[];
   drivers: WindowsPrinterDriver[];
+  warnings: string[];
   sampledAt?: string;
 };
 
@@ -102,7 +109,7 @@ export type ReceiptPrinterInfo = {
   model: string;
   status: string;
   isConnected: boolean;
-  isDefault: boolean;
+  isDefault: boolean | null;
   connectionType: string;
   ipAddress: string;
   driverName: string;

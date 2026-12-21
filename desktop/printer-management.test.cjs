@@ -79,6 +79,44 @@ test("printer inventory parsing preserves hardware and queue driver metadata", (
   assert.equal(inventory.drivers[0].name, "Xprinter XP-A160H");
 });
 
+test("printer inventory retains shared queue and Windows driver metadata", () => {
+  const inventory = parseWindowsPrinterInventory(JSON.stringify({
+    devices: [],
+    queues: [{
+      name: "\\\\print-server\\FrontDesk",
+      driverName: "HP Universal Printing PCL 6",
+      manufacturer: "HP",
+      portName: "WSD-1234",
+      ipAddress: "",
+      printerStatus: null,
+      extendedPrinterStatus: null,
+      detectedErrorState: null,
+      workOffline: null,
+      isDefault: null,
+      pnpDeviceId: "",
+      shared: false,
+      shareName: "",
+      computerName: "print-server",
+      spoolerType: "Connection",
+      jobs: [],
+    }],
+    drivers: [{
+      name: "HP Universal Printing PCL 6",
+      manufacturer: "HP",
+      driverPath: "C:\\Windows\\System32\\DriverStore\\FileRepository\\hp.dll",
+      platform: "Windows x64",
+      version: 3,
+    }],
+    warnings: ["PnP status could not be queried."],
+  }));
+  assert.equal(inventory.queues[0].manufacturer, "HP");
+  assert.equal(inventory.queues[0].isDefault, null);
+  assert.equal(inventory.queues[0].computerName, "print-server");
+  assert.equal(inventory.drivers[0].manufacturer, "HP");
+  assert.deepEqual(inventory.warnings, ["PnP status could not be queried."]);
+  assert.equal(getPrinterConnectionType("WSD-1234", inventory.queues[0]), "Shared");
+});
+
 test("printer inventory parsing rejects malformed records", () => {
   assert.throws(() => parseWindowsPrinterInventory("not json"), /unreadable printer inventory/);
   assert.throws(() => parseWindowsPrinterInventory(JSON.stringify({
@@ -116,6 +154,13 @@ test("live printer status uses verified Windows spooler fields", () => {
     detectedErrorState: 2,
     jobs: [{ status: "Printing", statusMask: 16 }],
   }), { label: "Printing", isConnected: true });
+  assert.deepEqual(getPrinterLiveStatus({
+    workOffline: null,
+    printerStatus: null,
+    extendedPrinterStatus: null,
+    detectedErrorState: null,
+    jobs: [],
+  }), { label: "Unknown", isConnected: false });
 });
 
 test("printer connection type identifies USB, COM and network ports", () => {
@@ -124,6 +169,9 @@ test("printer connection type identifies USB, COM and network ports", () => {
   assert.equal(getPrinterConnectionType("WSD-1234"), "Network");
   assert.equal(getPrinterConnectionType("PORTPROMPT:"), "Virtual");
   assert.equal(getPrinterConnectionType(""), "Unknown");
+  assert.equal(getPrinterConnectionType("WSD-1234", { shared: true }), "Network / Shared");
+  assert.equal(getPrinterConnectionType("WSD-1234", { computerName: "print-server" }), "Shared");
+  assert.equal(getPrinterConnectionType("WSD-1234", { spoolerType: "2" }), "Shared");
 });
 
 test("network printer IPs are shown only when Windows reports a valid address", () => {

@@ -64,8 +64,7 @@ const settingsSections = [
 ] as const;
 
 function canAccessSettingsSection(user: User, module: string): boolean {
-  if (module === "printer_settings") return user.modules?.includes("pos") === true
-    && user.roles.some((role) => ["admin", "manager", "cashier"].includes(role));
+  if (module === "printer_settings") return user.roles.includes("admin");
   if (module === "recycle_bin") return user.roles.includes("admin");
   if (module === "branches") return user.roles.includes("admin") && user.modules?.includes("branches") === true;
   return user.modules?.includes(module) === true
@@ -438,9 +437,7 @@ function AuthenticatedApp() {
               <Route path="price-history" element={<PermissionRoute module="price_history" user={me.data}><PriceHistoryPage /></PermissionRoute>} />
               <Route path="backups" element={<PermissionRoute module="backups" user={me.data}><BackupsPage /></PermissionRoute>} />
               <Route path="offline-sync" element={<PermissionRoute module="sync_monitor" user={me.data}><OfflineSyncPage /></PermissionRoute>} />
-              <Route path="printers" element={canAccessSettingsSection(me.data, "printer_settings")
-                ? <PrinterManagementPage />
-                : <AccessDeniedPage />} />
+              <Route path="printers" element={<AdminRoleRoute user={me.data}><PrinterManagementPage /></AdminRoleRoute>} />
               <Route path="recycle-bin" element={<AdminRoleRoute user={me.data}><RecycleBinPage /></AdminRoleRoute>} />
               <Route path="branches" element={<PermissionRoute module="branches" user={me.data}><AdminRoleRoute user={me.data}><BranchesPage /></AdminRoleRoute></PermissionRoute>} />
             </Route>

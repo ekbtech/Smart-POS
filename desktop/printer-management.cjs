@@ -19,52 +19,91 @@ const DRIVER_DOWNLOAD_REFERER = "https://www.xprinter.net/companyfile/11/";
 
 const WINDOWS_INVENTORY_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
-$jobs = @(
-  Get-CimInstance -ClassName Win32_PrintJob -Property Name,Status,StatusMask -ErrorAction Stop |
-    ForEach-Object {
-      $separator = $_.Name.LastIndexOf(',')
-      [pscustomobject]@{
-        printerName = if ($separator -gt 0) { $_.Name.Substring(0, $separator).Trim() } else { [string]$_.Name }
-        status = [string]$_.Status
-        statusMask = [int]$_.StatusMask
-      }
-    }
-)
-$devices = @(
-  Get-CimInstance -ClassName Win32_PnPEntity -Filter "PNPDeviceID LIKE 'USB%' OR PNPDeviceID LIKE 'USBPRINT%'" -Property Name,Manufacturer,PNPDeviceID,HardwareID,CompatibleID,PNPClass,Service,Status,ConfigManagerErrorCode -ErrorAction Stop |
-    Where-Object {
-      $_.PNPDeviceID -match '^(USB|USBPRINT)\\' -and
-      ($_.PNPClass -match '(?i)printer' -or $_.Service -match '(?i)usbprint' -or $_.Name -match '(?i)printer|thermal|esc.?pos|xprinter') -and
-      $_.Name -notmatch '(?i)^No Printer Attached$'
-    } |
-    ForEach-Object {
-      [pscustomobject]@{
-        name = [string]$_.Name
-        deviceId = [string]$_.PNPDeviceID
-        class = 'USB'
-        status = [string]$_.Status
-        manufacturer = [string]$_.Manufacturer
-        hardwareIds = @($_.HardwareID | Where-Object { $_ })
-        compatibleIds = @($_.CompatibleID | Where-Object { $_ })
-        pnpClass = [string]$_.PNPClass
-        service = [string]$_.Service
-        problemCode = if ($null -ne $_.ConfigManagerErrorCode) {
-          [int]$_.ConfigManagerErrorCode
-        } else { $null }
-      }
-    }
-)
-$ports = @(
-  Get-PrinterPort -ErrorAction SilentlyContinue |
-    Select-Object Name,PrinterHostAddress
-)
-$queues = @(
-  Get-CimInstance -ClassName Win32_Printer -Property Name,DriverName,PortName,PrinterStatus,ExtendedPrinterStatus,DetectedErrorState,WorkOffline,Default,PNPDeviceID -ErrorAction Stop |
-    Where-Object { $_.Name } |
-    ForEach-Object {
+$warnings = @()
+try {
+  $spoolerPrinters = @(Get-Printer -ErrorAction Stop | Where-Object { $_.Name })
+  $extendedQueues = @()
+  try {
+    $extendedQueues = @(Get-CimInstance -ClassName Win32_Printer -Property Name,PrinterStatus,ExtendedPrinterStatus,DetectedErrorState,WorkOffline,Default,PNPDeviceID -ErrorAction Stop)
+  } catch {
+    $warnings += "Extended Windows printer status is unavailable: $($_.Exception.Message)"
+  }
+  $jobs = @()
+  try {
+    $jobs = @(
+      Get-CimInstance -ClassName Win32_PrintJob -Property Name,Status,StatusMask -ErrorAction Stop |
+        ForEach-Object {
+          $separator = $_.Name.LastIndexOf(',')
+          [pscustomobject]@{
+            printerName = if ($separator -gt 0) { $_.Name.Substring(0, $separator).Trim() } else { [string]$_.Name }
+            status = [string]$_.Status
+            statusMask = [int]$_.StatusMask
+          }
+        }
+    )
+  } catch {
+    $warnings += "Windows print-job status is unavailable: $($_.Exception.Message)"
+  }
+  $devices = @()
+  try {
+    $devices = @(
+      Get-CimInstance -ClassName Win32_PnPEntity -Filter "PNPDeviceID LIKE 'USB%' OR PNPDeviceID LIKE 'USBPRINT%'" -Property Name,Manufacturer,PNPDeviceID,HardwareID,CompatibleID,PNPClass,Service,Status,ConfigManagerErrorCode -ErrorAction Stop |
+        Where-Object {
+          $_.PNPDeviceID -match '^(USB|USBPRINT)\\' -and
+          ($_.PNPClass -match '(?i)printer' -or $_.Service -match '(?i)usbprint' -or $_.Name -match '(?i)printer|thermal|esc.?pos|xprinter') -and
+          $_.Name -notmatch '(?i)^No Printer Attached$'
+        } |
+        ForEach-Object {
+          [pscustomobject]@{
+            name = [string]$_.Name
+            deviceId = [string]$_.PNPDeviceID
+            class = 'USB'
+            status = [string]$_.Status
+            manufacturer = [string]$_.Manufacturer
+            hardwareIds = @($_.HardwareID | Where-Object { $_ })
+            compatibleIds = @($_.CompatibleID | Where-Object { $_ })
+            pnpClass = [string]$_.PNPClass
+            service = [string]$_.Service
+            problemCode = if ($null -ne $_.ConfigManagerErrorCode) {
+              [int]$_.ConfigManagerErrorCode
+            } else { $null }
+          }
+        }
+    )
+  } catch {
+    $warnings += "Windows Plug and Play details are unavailable: $($_.Exception.Message)"
+  }
+  $ports = @()
+  try {
+    $ports = @(Get-PrinterPort -ErrorAction Stop | Select-Object Name,PrinterHostAddress)
+  } catch {
+    $warnings += "Windows printer port details are unavailable: $($_.Exception.Message)"
+  }
+  $drivers = @()
+  try {
+    $drivers = @(
+      Get-PrinterDriver -ErrorAction Stop |
+        ForEach-Object {
+          [pscustomobject]@{
+            name = [string]$_.Name
+            manufacturer = [string]$_.Manufacturer
+            driverPath = [string]$_.DriverPath
+            platform = [string]$_.PrinterEnvironment
+            version = if ($null -ne $_.MajorVersion) { [int]$_.MajorVersion } else { $null }
+          }
+        }
+    )
+  } catch {
+    $warnings += "Windows printer driver details are unavailable: $($_.Exception.Message)"
+  }
+  $queues = @(
+    $spoolerPrinters | ForEach-Object {
       $printerName = [string]$_.Name
+      $driverName = [string]$_.DriverName
       $portName = [string]$_.PortName
+      $extendedQueue = $extendedQueues | Where-Object { $_.Name -eq $printerName } | Select-Object -First 1
       $configuredPort = $ports | Where-Object { $_.Name -eq $portName } | Select-Object -First 1
+      $driver = $drivers | Where-Object { $_.Name -eq $driverName } | Select-Object -First 1
       $ipAddress = [string]$configuredPort.PrinterHostAddress
       if (-not $ipAddress -and $portName -match '^IP_(?<address>(?:\d{1,3}\.){3}\d{1,3})$') {
         $ipAddress = $Matches.address
@@ -76,33 +115,31 @@ $queues = @(
       }
       [pscustomobject]@{
         name = $printerName
-        driverName = [string]$_.DriverName
+        driverName = $driverName
+        manufacturer = [string]$driver.Manufacturer
         portName = $portName
         ipAddress = $ipAddress
-        printerStatus = if ($null -ne $_.PrinterStatus) { [int]$_.PrinterStatus } else { $null }
-        extendedPrinterStatus = if ($null -ne $_.ExtendedPrinterStatus) { [int]$_.ExtendedPrinterStatus } else { $null }
-        detectedErrorState = if ($null -ne $_.DetectedErrorState) { [int]$_.DetectedErrorState } else { $null }
-        workOffline = [bool]$_.WorkOffline
-        isDefault = [bool]$_.Default
-        pnpDeviceId = [string]$_.PNPDeviceID
+        printerStatus = if ($null -ne $extendedQueue.PrinterStatus) { [int]$extendedQueue.PrinterStatus } else { $null }
+        extendedPrinterStatus = if ($null -ne $extendedQueue.ExtendedPrinterStatus) { [int]$extendedQueue.ExtendedPrinterStatus } else { $null }
+        detectedErrorState = if ($null -ne $extendedQueue.DetectedErrorState) { [int]$extendedQueue.DetectedErrorState } else { $null }
+        workOffline = if ($null -ne $extendedQueue) { [bool]$extendedQueue.WorkOffline } else { $null }
+        isDefault = if ($null -ne $extendedQueue) { [bool]$extendedQueue.Default } else { $null }
+        pnpDeviceId = [string]$extendedQueue.PNPDeviceID
+        shared = [bool]$_.Shared
+        shareName = [string]$_.ShareName
+        computerName = [string]$_.ComputerName
+        spoolerType = [string]$_.Type
         jobs = @($jobs | Where-Object { $_.printerName -eq $printerName } | ForEach-Object {
           [pscustomobject]@{ status = $_.status; statusMask = $_.statusMask }
         })
       }
     }
-)
-$drivers = @(
-  Get-CimInstance -ClassName Win32_PrinterDriver -Property Name,DriverPath,SupportedPlatform,Version -ErrorAction Stop |
-    ForEach-Object {
-      [pscustomobject]@{
-        name = [string]$_.Name
-        driverPath = [string]$_.DriverPath
-        platform = [string]$_.SupportedPlatform
-        version = [int]$_.Version
-      }
-    }
-)
-[pscustomobject]@{ devices = $devices; queues = $queues; drivers = $drivers } | ConvertTo-Json -Compress -Depth 5
+  )
+  [pscustomobject]@{ devices = $devices; queues = $queues; drivers = $drivers; warnings = $warnings } | ConvertTo-Json -Compress -Depth 5
+} catch {
+  [Console]::Error.WriteLine($_.Exception.Message)
+  exit 1
+}
 `;
 
 function normalizePrinterSettings(value = {}) {
@@ -149,6 +186,11 @@ function normalizeInventoryRecord(value, fields) {
       result[field] = item ?? null;
     } else if (type === "boolean") {
       result[field] = item === true;
+    } else if (type === "boolean-or-null") {
+      if (item !== undefined && item !== null && typeof item !== "boolean") {
+        throw new Error(`Windows returned an invalid printer inventory field: ${field}.`);
+      }
+      result[field] = item ?? null;
     } else if (type === "jobs") {
       if (item !== undefined && item !== null && !Array.isArray(item)) {
         throw new Error(`Windows returned an invalid printer inventory field: ${field}.`);
@@ -187,23 +229,30 @@ function parseWindowsPrinterInventory(output) {
   const queues = Array.isArray(parsed.queues) ? parsed.queues.map((queue) => normalizeInventoryRecord(queue, {
     name: "string",
     driverName: "string",
+    manufacturer: "string",
     portName: "string",
     ipAddress: "string",
     printerStatus: "number-or-null",
     extendedPrinterStatus: "number-or-null",
     detectedErrorState: "number-or-null",
-    workOffline: "boolean",
-    isDefault: "boolean",
+    workOffline: "boolean-or-null",
+    isDefault: "boolean-or-null",
     pnpDeviceId: "string",
+    shared: "boolean",
+    shareName: "string",
+    computerName: "string",
+    spoolerType: "string",
     jobs: "jobs",
   })) : [];
   const drivers = Array.isArray(parsed.drivers) ? parsed.drivers.map((driver) => normalizeInventoryRecord(driver, {
     name: "string",
+    manufacturer: "string",
     driverPath: "string",
     platform: "string",
     version: "number-or-null",
   })) : [];
-  return { devices, queues, drivers };
+  const warnings = Array.isArray(parsed.warnings) ? parsed.warnings.filter((warning) => typeof warning === "string") : [];
+  return { devices, queues, drivers, warnings };
 }
 
 function getPrinterLiveStatus(queue) {
@@ -235,16 +284,23 @@ function getPrinterLiveStatus(queue) {
   if (printerStatus === 3 || extendedStatus === 3) {
     return { label: "Connected - Idle", isConnected: true };
   }
-  return { label: "Status unavailable", isConnected: false };
+  return { label: "Unknown", isConnected: false };
 }
 
-function getPrinterConnectionType(portName) {
+function getPrinterConnectionType(portName, queue = {}) {
   const port = typeof portName === "string" ? portName.trim() : "";
-  if (/^USB/i.test(port)) return "USB";
-  if (/^COM\d+:/i.test(port)) return "Serial / COM";
-  if (/^(WSD-|IP_|TCP|Standard TCP)/i.test(port)) return "Network";
-  if (/^(FILE:|NUL:|PORTPROMPT:)/i.test(port)) return "Virtual";
-  return port ? "Other" : "Unknown";
+  const connectionType = /^USB/i.test(port) ? "USB"
+    : /^COM\d+:/i.test(port) ? "Serial / COM"
+      : /^(WSD-|IP_|TCP|Standard TCP)/i.test(port) ? "Network"
+        : /^(FILE:|NUL:|PORTPROMPT:)/i.test(port) ? "Virtual"
+          : port ? "Other" : "Unknown";
+  if (queue.spoolerType?.toLowerCase() === "connection"
+    || Number(queue.spoolerType) === 2
+    || queue.computerName
+    || /^\\\\/.test(queue.name ?? "")) return "Shared";
+  return queue.shared === true && connectionType !== "Unknown"
+    ? `${connectionType} / Shared`
+    : connectionType;
 }
 
 function getPrinterIpAddress(queue) {
@@ -290,7 +346,7 @@ function getPrinterIdentity(queue, devices = []) {
 
 function queryWindowsPrinterInventory(platform = process.platform) {
   if (platform !== "win32") {
-    return Promise.resolve({ devices: [], queues: [], drivers: [], sampledAt: new Date().toISOString() });
+    return Promise.resolve({ devices: [], queues: [], drivers: [], warnings: [], sampledAt: new Date().toISOString() });
   }
   const encodedScript = Buffer.from(WINDOWS_INVENTORY_SCRIPT, "utf16le").toString("base64");
   return new Promise((resolve, reject) => {
@@ -307,7 +363,7 @@ function queryWindowsPrinterInventory(platform = process.platform) {
       windowsHide: true,
     }, (error, stdout, stderr) => {
       if (error) {
-        const detail = stderr.trim();
+        const detail = [stdout.trim(), stderr.trim()].filter(Boolean).join(" ");
         reject(new Error(`Windows printer detection failed${detail ? `: ${detail}` : "."}`));
         return;
       }

@@ -30,7 +30,7 @@ let lastPrinterSnapshot = "";
 let printerWatchPromise;
 let inventoryQueryPromise;
 let lastInventoryCheck = 0;
-let cachedPrinterInventory = { devices: [], queues: [], drivers: [] };
+let cachedPrinterInventory = { devices: [], queues: [], drivers: [], warnings: [] };
 
 function assertTrustedRenderer(event) {
   const rawUrl = event.senderFrame?.url;
@@ -71,7 +71,7 @@ function getWindowsPrinterInventory() {
           const liveStatus = getPrinterLiveStatus(queue);
           return {
             ...queue,
-            connectionType: getPrinterConnectionType(queue.portName),
+            connectionType: getPrinterConnectionType(queue.portName, queue),
             liveStatus: liveStatus.label,
             isConnected: liveStatus.isConnected,
           };
@@ -224,7 +224,7 @@ async function watchPrinterChanges() {
       lastInventoryCheck = Date.now();
       cachedPrinterInventory = await getWindowsPrinterInventory();
     } else if (!preferences.automaticDetection) {
-      cachedPrinterInventory = { devices: [], queues: [], drivers: [] };
+      cachedPrinterInventory = { devices: [], queues: [], drivers: [], warnings: [] };
     }
     const snapshot = JSON.stringify({
       printers: printers.map(({ name, status, isDefault }) => ({ name, status, isDefault })),

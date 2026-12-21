@@ -275,19 +275,22 @@ function createPrinterService(options = {}) {
     inventoryPromise = Promise.resolve(inventoryQuery())
       .then(async (result) => {
         const queuesByName = new Map();
+        const devices = Array.isArray(result?.devices) ? result.devices : [];
+        const drivers = Array.isArray(result?.drivers) ? result.drivers : [];
         for (const rawQueue of Array.isArray(result?.queues) ? result.queues : []) {
           if (!rawQueue?.name || queuesByName.has(String(rawQueue.name).toLowerCase())) continue;
-          const device = getPrinterDevice(rawQueue, result.devices ?? []);
-          const identity = getPrinterIdentity(rawQueue, result.devices ?? []);
+          const device = getPrinterDevice(rawQueue, devices);
+          const driver = drivers.find((item) => item.name === rawQueue.driverName);
+          const identity = getPrinterIdentity(rawQueue, devices);
           const status = getPrinterLiveStatus(rawQueue);
           const queue = {
             ...rawQueue,
             identity,
             device,
-            manufacturer: device?.manufacturer || "",
+            manufacturer: rawQueue.manufacturer || driver?.manufacturer || device?.manufacturer || "",
             model: device?.name || rawQueue.driverName || "Not reported by Windows",
             deviceIdentifier: device?.deviceId || rawQueue.pnpDeviceId || "",
-            connectionType: getPrinterConnectionType(rawQueue.portName),
+            connectionType: getPrinterConnectionType(rawQueue.portName, rawQueue),
             liveStatus: status.label,
             isConnected: status.isConnected,
             lastDetectedAt: new Date().toISOString(),
@@ -295,18 +298,19 @@ function createPrinterService(options = {}) {
           queuesByName.set(String(queue.name).toLowerCase(), queue);
         }
         const queues = [...queuesByName.values()];
-        const devices = Array.isArray(result?.devices)
-          ? [...new Map(result.devices.filter((device) => device?.deviceId)
+        const uniqueDevices = devices.length
+          ? [...new Map(devices.filter((device) => device?.deviceId)
             .map((device) => [String(device.deviceId).toLowerCase(), device])).values()]
           : [];
         inventory = {
-          devices,
+          devices: uniqueDevices,
           queues,
-          drivers: Array.isArray(result?.drivers) ? result.drivers : [],
+          drivers,
+          warnings: Array.isArray(result?.warnings) ? result.warnings : [],
           sampledAt: result?.sampledAt ?? new Date().toISOString(),
         };
         inventoryCheckedAt = Date.now();
-        lastScanError = "";
+        lastScanError = inventory.warnings.join(" ");
         const updatedSettings = resolvePrinterRename(config.settings, queues);
         if (updatedSettings !== config.settings) {
           config.settings = updatedSettings;
@@ -337,7 +341,7 @@ function createPrinterService(options = {}) {
       model: queue.model,
       status: queue.liveStatus,
       isConnected: queue.isConnected,
-      isDefault: Boolean(queue.isDefault),
+      isDefault: queue.isDefault,
       connectionType: queue.connectionType,
       ipAddress: getPrinterIpAddress(queue),
       driverName: queue.driverName,
@@ -373,7 +377,7 @@ function createPrinterService(options = {}) {
     return {
       printers,
       inventory: currentInventory,
-      defaultPrinterName: currentInventory.queues.find((queue) => queue.isDefault)?.name ?? "",
+      defaultPrinterName: currentInventory.queues.find((queue) => queue.isDefault === true)?.name ?? "",
       selectedPrinterName: roleSettings.printerName,
       settings: config.settings,
       sampledAt: currentInventory.sampledAt,
