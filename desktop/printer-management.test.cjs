@@ -4,6 +4,7 @@ const {
   DEFAULT_PRINTER_SETTINGS,
   getPrinterLiveStatus,
   getPrinterConnectionType,
+  getPrinterIpAddress,
   normalizePrinterSettings,
   parseWindowsPrinterInventory,
 } = require("./printer-management.cjs");
@@ -27,10 +28,10 @@ test("printer settings restore safe defaults and preserve supported choices", ()
 test("printer settings preserve a verified physical-printer identity", () => {
   assert.deepEqual(normalizePrinterSettings({
     printerName: "XP-80C",
-    printerIdentity: { key: "portname", value: "USB005" },
+    printerIdentity: { key: "pnpdeviceid", value: "USBPRINT\\XPRINTER_MODEL\\SERIAL_0815" },
   }), {
     printerName: "XP-80C",
-    printerIdentity: { key: "portname", value: "usb005" },
+    printerIdentity: { key: "pnpdeviceid", value: "usbprint\\xprinter_model\\serial_0815" },
     paperWidthMm: 80,
     automaticDetection: true,
     automaticReceiptPrinting: true,
@@ -56,6 +57,7 @@ test("printer inventory parsing preserves hardware and queue driver metadata", (
       name: "Xprinter XP-80",
       driverName: "Xprinter XP-80",
       portName: "USB004",
+      ipAddress: "",
       printerStatus: 3,
       workOffline: false,
     }],
@@ -73,6 +75,7 @@ test("printer inventory parsing preserves hardware and queue driver metadata", (
   ]);
   assert.equal(inventory.queues[0].driverName, "Xprinter XP-80");
   assert.equal(inventory.queues[0].portName, "USB004");
+  assert.equal(inventory.queues[0].ipAddress, "");
   assert.equal(inventory.drivers[0].name, "Xprinter XP-A160H");
 });
 
@@ -121,4 +124,10 @@ test("printer connection type identifies USB, COM and network ports", () => {
   assert.equal(getPrinterConnectionType("WSD-1234"), "Network");
   assert.equal(getPrinterConnectionType("PORTPROMPT:"), "Virtual");
   assert.equal(getPrinterConnectionType(""), "Unknown");
+});
+
+test("network printer IPs are shown only when Windows reports a valid address", () => {
+  assert.equal(getPrinterIpAddress({ ipAddress: "192.168.1.25", portName: "IP_192.168.1.25" }), "192.168.1.25");
+  assert.equal(getPrinterIpAddress({ portName: "IP_10.0.0.8" }), "10.0.0.8");
+  assert.equal(getPrinterIpAddress({ ipAddress: "not-an-ip", portName: "WSD-1234" }), "");
 });

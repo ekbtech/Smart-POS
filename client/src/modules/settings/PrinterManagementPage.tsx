@@ -1,145 +1,157 @@
-import { Printer, RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Eye, PlugZap, Printer, RefreshCw, Trash2 } from "lucide-react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { getErrorMessage } from "../../api";
 import {
   discoverReceiptPrinterStatus,
-  getReceiptPrinterSettings,
-  onQzTrayConnectionChange,
+  getPrinterAgentJobs,
+  getPrinterAgentStatus,
+  refreshReceiptPrinterStatus,
+  removeSavedPrinterConfiguration,
   saveReceiptPrinter,
   saveReceiptPrinterSettings,
   testReceiptPrinter,
+  type LocalPrinterJob,
+  type PrinterRole,
   type ReceiptPrinterDiscovery,
+  type ReceiptPrinterInfo,
   type ReceiptPrinterSettings,
   type WindowsPrinterInventory,
 } from "../../thermal-printer";
 
+const emptyInventory: WindowsPrinterInventory = { devices: [], queues: [], drivers: [] };
+const defaultSettings: ReceiptPrinterSettings = {
+  printerName: "",
+  printerRoles: { receipt: { printerName: "" }, invoice: { printerName: "" } },
+  paperWidthMm: 80,
+  automaticDetection: true,
+  automaticReceiptPrinting: true,
+};
+const emptyDiscovery: ReceiptPrinterDiscovery = {
+  printers: [],
+  defaultPrinterName: "",
+  selectedPrinterName: "",
+  inventory: emptyInventory,
+  settings: defaultSettings,
+  sampledAt: "",
+  isScanning: false,
+  lastScanError: "",
+  role: "receipt",
+};
+
+function statusColor(status: string): string {
+  if (status === "Ready" || status === "Connected" || status === "Connected - Idle") return "connected";
+  if (status === "Printing") return "printing";
+  if (status === "Busy") return "busy";
+  if (status === "Error") return "error";
+  if (status === "Offline" || status === "Disconnected") return "offline";
+  if (status === "Paper Out" || status === "Paper Jam") return "paper";
+  return "unknown";
+}
+
+function printerIdentityLabel(printer: ReceiptPrinterInfo): string {
+  const identifier = printer.deviceIdentifier || printer.pnpDeviceId;
+  return identifier || "Windows does not report a unique device identifier";
+}
+
 export function PrinterManagementPage() {
-  const [discovery, setDiscovery] = useState<ReceiptPrinterDiscovery>({
-    printers: [],
-    defaultPrinterName: "",
-    selectedPrinterName: "",
-  });
+  const [discovery, setDiscovery] = useState<ReceiptPrinterDiscovery>(emptyDiscovery);
+  const [settings, setSettings] = useState<ReceiptPrinterSettings>(defaultSettings);
+  const [jobs, setJobs] = useState<LocalPrinterJob[]>([]);
+  const [role, setRole] = useState<PrinterRole>("receipt");
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [testing, setTesting] = useState(false);
+  const [testingPrinter, setTestingPrinter] = useState("");
+  const [serviceStatus, setServiceStatus] = useState<"connected" | "disconnected">("disconnected");
+  const [agentReady, setAgentReady] = useState(false);
+  const [detailsPrinter, setDetailsPrinter] = useState("");
+  const [installingDriver, setInstallingDriver] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [settings, setSettings] = useState<ReceiptPrinterSettings>({
-    printerName: "",
-    paperWidthMm: 80,
-    automaticDetection: true,
-    automaticReceiptPrinting: true,
-  });
-  const [inventory, setInventory] = useState<WindowsPrinterInventory>({ devices: [], queues: [], drivers: [] });
-  const [installingDriver, setInstallingDriver] = useState(false);
   const [lastRefresh, setLastRefresh] = useState<Date | null>(null);
-  const [discoveryStatus, setDiscoveryStatus] = useState<"Connected" | "Disconnected" | "Detecting" | "Ready" | "Error">("Detecting");
   const refreshInFlight = useRef(false);
 
-  const refresh = useCallback(async (loadUsbInventory = true) => {
+  const refresh = useCallback(async (force = false) => {
     if (refreshInFlight.current) return;
     refreshInFlight.current = true;
     setRefreshing(true);
-    setDiscoveryStatus("Detecting");
     try {
-      const current = await discoverReceiptPrinterStatus();
+      const currentServiceStatus = await getPrinterAgentStatus();
+      setServiceStatus(currentServiceStatus);
+      if (currentServiceStatus === "disconnected") {
+        setAgentReady(false);
+        setError("The local Windows printer agent is not running. Start or install the agent, then refresh.");
+        setDiscovery((current) => ({
+          ...current,
+          printers: current.selectedPrinterName
+            ? current.printers
+              .filter((printer) => printer.name === current.selectedPrinterName)
+              .map((printer) => ({ ...printer, status: "Disconnected", isConnected: false }))
+            : [],
+        }));
+        return;
+      }
+
+      const current = force
+        ? await refreshReceiptPrinterStatus(role)
+        : await discoverReceiptPrinterStatus(role);
       setDiscovery(current);
-      setSettings(await getReceiptPrinterSettings());
-      const selected = current.printers.find(({ name }) => name === current.selectedPrinterName);
-      setDiscoveryStatus(selected
-        ? selected.status === "Ready" ? "Ready" : selected.isConnected ? "Connected" : "Disconnected"
-        : "Disconnected");
-      if (window.smartPosDesktop && loadUsbInventory) {
-        const nextInventory = await window.smartPosDesktop.getPrinterInventory();
-        setInventory(nextInventory);
-        setLastRefresh(nextInventory.sampledAt ? new Date(nextInventory.sampledAt) : new Date());
-      } else {
-        if (!window.smartPosDesktop) setInventory({ devices: [], queues: [], drivers: [] });
-        setLastRefresh(new Date());
-      }
-      setError("");
+      setSettings(current.settings);
+      setAgentReady(true);
+      setLastRefresh(current.sampledAt ? new Date(current.sampledAt) : new Date());
+      const currentJobs = await getPrinterAgentJobs();
+      setJobs(currentJobs);
+      setError(current.lastScanError);
     } catch (reason) {
-      setDiscoveryStatus("Error");
-      if (!window.smartPosDesktop) {
-        setDiscovery((current) => {
-          const selected = current.printers.find(({ name }) => name === current.selectedPrinterName);
-          return {
-            ...current,
-            printers: selected
-              ? [{ ...selected, status: "Disconnected", isConnected: false }]
-              : [],
-          };
-        });
-      }
-      setError(getErrorMessage(reason));
+      const message = getErrorMessage(reason);
+      setAgentReady(false);
+      if (await getPrinterAgentStatus() === "disconnected") setServiceStatus("disconnected");
+      setError(message);
+      setDiscovery((current) => ({
+        ...current,
+        printers: current.selectedPrinterName
+          ? current.printers
+            .filter((printer) => printer.name === current.selectedPrinterName)
+            .map((printer) => ({ ...printer, status: "Disconnected", isConnected: false }))
+          : [],
+      }));
+      setJobs([]);
     } finally {
       refreshInFlight.current = false;
       setRefreshing(false);
       setLoading(false);
     }
-  }, []);
+  }, [role]);
 
   useEffect(() => {
-    void refresh();
-    const liveRefresh = window.setInterval(() => void refresh(true), 5_000);
-    const stopQzListening = window.smartPosDesktop ? undefined : onQzTrayConnectionChange((connected) => {
-      if (connected) {
-        void refresh();
-        return;
-      }
-      setDiscoveryStatus("Disconnected");
-      setDiscovery((current) => {
-        const selected = current.printers.find(({ name }) => name === current.selectedPrinterName);
-        return {
-          ...current,
-          printers: selected
-            ? [{ ...selected, status: "Disconnected", isConnected: false }]
-            : [],
-        };
-      });
-    });
-    const stopListening = window.smartPosDesktop?.onPrintersChanged((snapshot) => {
-      setInventory(snapshot.inventory);
-      setLastRefresh(snapshot.inventory.sampledAt ? new Date(snapshot.inventory.sampledAt) : new Date());
-      void refresh(false);
-    });
-    return () => {
-      window.clearInterval(liveRefresh);
-      stopQzListening?.();
-      stopListening?.();
-    };
+    void refresh(true);
+    const timer = window.setInterval(() => void refresh(), 5_000);
+    return () => window.clearInterval(timer);
   }, [refresh]);
 
   const changeDefault = async (printerName: string) => {
     setNotice("");
     try {
-      await saveReceiptPrinter(printerName);
-      setDiscovery((current) => ({ ...current, selectedPrinterName: printerName }));
-      setSettings((current) => ({ ...current, printerName }));
-      setNotice(`Default receipt printer saved: ${printerName}.`);
+      await saveReceiptPrinter(printerName, role);
+      await refresh(true);
+      setNotice(`The ${role} printer is now ${printerName}.`);
       setError("");
     } catch (reason) {
       setError(getErrorMessage(reason));
     }
   };
 
-  const installXprinterDriver = async () => {
-    if (!window.smartPosDesktop) return;
-    setInstallingDriver(true);
+  const sendTestPrint = async (printerName: string) => {
+    setTestingPrinter(printerName);
     setNotice("");
     try {
-      const result = await window.smartPosDesktop.installXpA160hDriver();
-      if (result.status === "cancelled") {
-        setNotice("Driver installation was cancelled. No driver change was made.");
-      } else {
-        setNotice(`Windows now reports the installed driver "${result.driverName}".`);
-        await refresh();
-      }
+      await testReceiptPrinter(printerName, role);
+      setNotice(`Test receipt was accepted by the Windows spooler for ${printerName}. Confirm it printed physically.`);
+      await refresh();
       setError("");
     } catch (reason) {
       setError(getErrorMessage(reason));
     } finally {
-      setInstallingDriver(false);
+      setTestingPrinter("");
     }
   };
 
@@ -155,104 +167,176 @@ export function PrinterManagementPage() {
     }
   };
 
-  const openVendorDriverPage = async () => {
+  const removeConfiguration = async () => {
     try {
-      if (window.smartPosDesktop) await window.smartPosDesktop.openXprinterSupport();
-      else window.open("https://www.xprinter.net/companyfile/11/", "_blank", "noopener,noreferrer");
+      await removeSavedPrinterConfiguration(role);
+      await refresh(true);
+      setNotice(`Saved ${role} printer configuration was removed. Windows queues were not changed.`);
+      setError("");
     } catch (reason) {
       setError(getErrorMessage(reason));
     }
   };
 
-  const sendTestPrint = async () => {
-    if (!discovery.selectedPrinterName) return;
-    setTesting(true);
-    setNotice("");
+  const installXprinterDriver = async () => {
+    if (!window.smartPosDesktop) return;
+    setInstallingDriver(true);
     try {
-      await testReceiptPrinter(discovery.selectedPrinterName);
-      setNotice(`Test receipt sent to ${discovery.selectedPrinterName}. Confirm it printed physically.`);
+      const result = await window.smartPosDesktop.installXpA160hDriver();
+      if (result.status === "cancelled") {
+        setNotice("Driver installation was cancelled. No driver change was made.");
+      } else {
+        setNotice(`Windows now reports the installed driver "${result.driverName}".`);
+        await refresh(true);
+      }
       setError("");
     } catch (reason) {
       setError(getErrorMessage(reason));
     } finally {
-      setTesting(false);
+      setInstallingDriver(false);
     }
   };
 
-  const getQueueStatus = (queue: WindowsPrinterInventory["queues"][number]) => {
-    if (queue.liveStatus) return queue.liveStatus;
-    if (queue.workOffline) return "Offline";
-    return "Status unavailable";
-  };
-  const getStatusColor = (status: string) => {
-    if (status === "Ready" || status === "Connected") return "connected";
-    if (status === "Disconnected") return "offline";
-    if (status === "Detecting") return "busy";
-    if (status === "Error") return "error";
-    if (status === "Printing") return "printing";
-    if (status === "Busy") return "busy";
-    if (status === "Offline") return "offline";
-    if (status === "Paper Out" || status === "Paper Jam") return "paper";
-    if (status === "Connected - Idle") return "connected";
-    return "unknown";
+  const refreshConnection = async (printer: ReceiptPrinterInfo) => {
+    await refresh(true);
+    setNotice(`Printer status refreshed for ${printer.name}. Disconnect or reconnect its cable in Windows if it remains offline.`);
   };
 
-  const selectedPrinter = discovery.printers.find(({ name }) => name === discovery.selectedPrinterName);
-  const installedXprinterDriver = inventory.drivers.find((driver) => /xprinter|xp-a160h/i.test(driver.name));
-  const xprinterUsbDetected = inventory.devices.some((device) => /xprinter/i.test(device.name));
-  const xprinterDetected = inventory.devices.some((device) => /xprinter/i.test(device.name))
-    || discovery.printers.some((printer) => /xprinter/i.test(printer.name));
+  const selectedPrinterName = discovery.selectedPrinterName;
+  const selectedPrinter = discovery.printers.find((printer) => printer.name === selectedPrinterName);
+  const xprinterUsbDetected = discovery.inventory.devices.some((device) =>
+    /xprinter/i.test(`${device.name} ${device.manufacturer}`));
+  const xprinterDetected = xprinterUsbDetected || discovery.printers.some((printer) =>
+    /xprinter/i.test(`${printer.name} ${printer.manufacturer} ${printer.driverName}`));
+  const installedXprinterDriver = discovery.inventory.drivers.find((driver) =>
+    /xprinter|xp-a160h/i.test(driver.name));
 
   return <section className="page-content enterprise-page">
     <div className="page-heading">
-      <div><div className="eyebrow"><span className="eyebrow-dot" /> LOCAL POS DEVICE</div><h1>Printer management</h1></div>
-      <button type="button" className="button button-light" onClick={() => void refresh()} disabled={loading || refreshing}>
-        <RefreshCw size={16} /> {loading || refreshing ? "Detecting…" : "Refresh Printers"}
+      <div>
+        <div className="eyebrow"><span className="eyebrow-dot" /> LOCAL POS DEVICE</div>
+        <h1>Printer management</h1>
+      </div>
+      <button type="button" className="button button-light" onClick={() => void refresh(true)} disabled={loading || refreshing}>
+        <RefreshCw size={16} /> {refreshing ? "Scanning…" : "Refresh printers"}
       </button>
     </div>
-    <section className="panel" aria-labelledby="receipt-printer-heading">
+
+    <section className="panel" aria-labelledby="printer-management-heading">
       <div className="enterprise-toolbar">
-        <div><h2 id="receipt-printer-heading">Receipt printer</h2>
-          <p>Printer queues refresh automatically while this page is open. QZ Tray supplies the live queue names in the browser; the desktop app also shows Windows spooler and USB status.</p></div>
+        <div>
+          <h2 id="printer-management-heading">Windows printer agent</h2>
+          <p>Printers are detected from Windows queues and Plug and Play device identifiers. USB arrival and removal events trigger a rescan, with a five-second reconciliation scan as a fallback.</p>
+        </div>
         <Printer size={22} aria-hidden="true" />
       </div>
       <div className="printer-refresh-meta" role="status">
-        <span>Discovery: {discoveryStatus}</span>
-        <span>{lastRefresh ? `Last successful refresh: ${lastRefresh.toLocaleTimeString("en-KE")}` : "Waiting for first printer refresh"}</span>
-        <span>Automatic refresh every 5 seconds</span>
+        <span>Agent: {serviceStatus === "connected" ? "Connected" : "Not running"}</span>
+        <span>Discovery: {refreshing || discovery.isScanning ? "Scanning" : settings.automaticDetection ? "Watching for device changes" : "Automatic detection paused"}</span>
+        <span>{lastRefresh ? `Last successful scan: ${lastRefresh.toLocaleTimeString("en-KE")}` : "Waiting for first successful scan"}</span>
       </div>
+
       {error && <div className="mpesa-config-error" role="alert">{error}</div>}
       {notice && <div className="success-banner" role="status">{notice}</div>}
+
+      {serviceStatus === "disconnected" && <div className="printer-driver-guidance">
+        <strong>Local printer service unavailable</strong>
+        <p>Smart POS will automatically discover Windows printers when the local printer service is running. No pairing code or printer registration is required.</p>
+      </div>}
+
       <div className="transaction-detail-summary">
-        <div><span>Selected printer</span><strong>{selectedPrinter?.name ?? (discovery.selectedPrinterName || "Not configured")}</strong></div>
-        <div><span>Connection status</span><strong>{selectedPrinter?.status ?? (discovery.selectedPrinterName ? "Disconnected" : "No printer selected")}</strong></div>
-        <div><span>Printer type</span><strong>{selectedPrinter?.type ?? "Unknown"}</strong></div>
-        <div><span>Default printer</span><strong>{selectedPrinter?.isDefault ? "Yes" : "No"}</strong></div>
+        <div><span>Configured {role} printer</span><strong>{selectedPrinter?.name ?? (selectedPrinterName || "Not configured")}</strong></div>
+        <div><span>Connection status</span><strong>{selectedPrinter?.status ?? (selectedPrinterName ? "Disconnected" : "No printer selected")}</strong></div>
+        <div><span>Manufacturer / model</span><strong>{selectedPrinter
+          ? [selectedPrinter.manufacturer, selectedPrinter.model].filter(Boolean).join(" / ") || "Not reported by Windows"
+          : "Unknown"}</strong></div>
+        <div><span>Connection type</span><strong>{selectedPrinter?.connectionType ?? "Unknown"}</strong></div>
         <div><span>Receipt paper</span><strong>{settings.paperWidthMm}mm</strong></div>
       </div>
+
       <div className="printer-management-form">
-        <label htmlFor="receipt-printer-select">Change default printer
-          <select id="receipt-printer-select" value={discovery.selectedPrinterName}
+        <label htmlFor="printer-role">Printer role
+          <select id="printer-role" value={role} onChange={(event) => setRole(event.target.value as PrinterRole)}>
+            <option value="receipt">Receipt printing</option>
+            <option value="invoice">Invoice printing</option>
+          </select>
+        </label>
+        <label htmlFor="printer-queue-select">Windows printer queue for {role}
+          <select id="printer-queue-select" value={selectedPrinterName}
             onChange={(event) => void changeDefault(event.target.value)}>
-            {!discovery.selectedPrinterName && <option value="">Select an available printer</option>}
-            {discovery.selectedPrinterName && !selectedPrinter?.isConnected
-              && <option value={discovery.selectedPrinterName} disabled>{discovery.selectedPrinterName} (Disconnected)</option>}
-            {discovery.printers.filter(({ isConnected }) => isConnected).map((printer) => <option key={printer.name} value={printer.name}>
-              {printer.name}{printer.isDefault ? " (OS default)" : ""}
+            <option value="">Select a Windows printer queue</option>
+            {discovery.printers.map((printer) => <option key={printer.name} value={printer.name}>
+              {printer.name} — {printer.status}
             </option>)}
           </select>
         </label>
       </div>
-      <div className="row-actions">
-        <button type="button" className="button button-primary" onClick={() => void sendTestPrint()}
-          disabled={!selectedPrinter?.isConnected || testing}>
-          <Printer size={16} /> {testing ? "Sending test…" : "Test print"}
-        </button>
-        <span role="status">{discovery.printers.length} printer queue{discovery.printers.length === 1 ? "" : "s"} detected</span>
-      </div>
+
+      {discovery.printers.length > 0 && <div className="product-table-wrap">
+        <table className="product-table">
+          <thead><tr>
+            <th>Printer name</th><th>Manufacturer / model</th><th>Connection</th><th>IP address</th><th>Device identifier</th>
+            <th>Windows queue</th><th>Status</th><th>OS default</th><th>POS default</th><th>Last detected</th><th>Actions</th>
+          </tr></thead>
+          <tbody>{discovery.printers.map((printer) => <Fragment key={printer.name}>
+            <tr className={printer.name === selectedPrinterName ? "printer-selected-row" : ""}>
+              <td><strong>{printer.name}</strong></td>
+              <td>{[printer.manufacturer, printer.model].filter(Boolean).join(" / ") || "Not reported"}</td>
+              <td>{printer.connectionType}</td>
+              <td>{printer.ipAddress || "—"}</td>
+              <td><code>{printerIdentityLabel(printer)}</code></td>
+              <td>{printer.name}</td>
+              <td><span className={`printer-status-badge printer-status-${statusColor(printer.status)}`}>{printer.status}</span></td>
+              <td>{printer.isDefault ? "Yes" : "No"}</td>
+              <td>{printer.roles.includes(role) ? "Yes" : "No"}</td>
+              <td>{printer.lastDetectedAt ? new Date(printer.lastDetectedAt).toLocaleTimeString("en-KE") : "Unavailable"}</td>
+              <td><div className="row-actions">
+                {!printer.roles.includes(role) && <button type="button" className="button button-light"
+                  onClick={() => void changeDefault(printer.name)}>Set as default</button>}
+                <button type="button" className="button button-light" disabled={!printer.isConnected
+                  || !printer.roles.includes(role) || testingPrinter === printer.name}
+                  onClick={() => void sendTestPrint(printer.name)}>
+                  <Printer size={14} /> {testingPrinter === printer.name ? "Testing…" : "Test print"}
+                </button>
+                {!printer.isConnected && <button type="button" className="button button-light"
+                  onClick={() => void refreshConnection(printer)}>
+                  <PlugZap size={14} /> Rescan
+                </button>}
+                <button type="button" className="button button-light"
+                  aria-expanded={detailsPrinter === printer.name}
+                  onClick={() => setDetailsPrinter((current) => current === printer.name ? "" : printer.name)}>
+                  <Eye size={14} /> Details
+                </button>
+                {printer.roles.includes(role) && <button type="button" className="button button-light"
+                  onClick={() => void removeConfiguration()}>
+                  <Trash2 size={14} /> Remove saved
+                </button>}
+              </div></td>
+            </tr>
+            {detailsPrinter === printer.name && <tr>
+              <td colSpan={11}>
+                <div className="printer-driver-guidance">
+                  <strong>Windows-reported printer details</strong>
+                  <span>Plug and Play instance: <code>{printer.pnpDeviceId || "Not reported"}</code></span>
+                  <span>Hardware IDs: <code>{printer.hardwareIds.join(", ") || "Not reported"}</code></span>
+                  <span>Port: <code>{printer.portName || "Not reported"}</code> (shown for diagnostics; never used as permanent identity)</span>
+                  <span>Network IP: <code>{printer.ipAddress || "Not reported by Windows"}</code></span>
+                  <span>Driver: {printer.driverName || "Not reported"}</span>
+                  <span>Connection status is based on Windows spooler and PnP fields; successful spooler submission does not prove paper output.</span>
+                </div>
+              </td>
+            </tr>}
+          </Fragment>)}</tbody>
+        </table>
+      </div>}
+
+      {!loading && agentReady && discovery.printers.length === 0 && <p role="status">
+        Windows did not report any installed printer queues. Connect the printer, install the model-specific Windows driver if needed, and refresh.
+      </p>}
+
       <div className="printer-management-form">
-        <label htmlFor="receipt-paper-width">Receipt paper width
-          <select id="receipt-paper-width" value={settings.paperWidthMm}
+        <label htmlFor="printer-paper-width">Receipt paper width
+          <select id="printer-paper-width" value={settings.paperWidthMm}
             onChange={(event) => void updateSetting({ paperWidthMm: event.target.value === "58" ? 58 : 80 })}>
             <option value={58}>58mm</option>
             <option value={80}>80mm</option>
@@ -261,7 +345,7 @@ export function PrinterManagementPage() {
         <label className="printer-setting-toggle">
           <input type="checkbox" checked={settings.automaticDetection}
             onChange={(event) => void updateSetting({ automaticDetection: event.target.checked })} />
-          Automatically detect newly installed printers
+          Automatically discover Windows printer and USB changes
         </label>
         <label className="printer-setting-toggle">
           <input type="checkbox" checked={settings.automaticReceiptPrinting}
@@ -269,65 +353,43 @@ export function PrinterManagementPage() {
           Print receipts automatically after completed sales
         </label>
       </div>
-      {discovery.printers.length > 0 && <div className="product-table-wrap"><table className="product-table">
-        <thead><tr><th>Printer</th><th>Type</th><th>Status</th><th>OS default</th><th>POS default</th></tr></thead>
-        <tbody>{discovery.printers.map((printer) => <tr key={printer.name}>
-          <td>{printer.name}</td><td>{printer.type}</td><td>{printer.status}</td>
-          <td>{printer.isDefault ? "Yes" : "No"}</td>
-          <td>{printer.name === discovery.selectedPrinterName ? "Yes" : "No"}</td>
-        </tr>)}</tbody>
-      </table></div>}
-      {window.smartPosDesktop && <>
-        <h3>Connected USB printer devices</h3>
-        {inventory.devices.length
-          ? <div className="product-table-wrap"><table className="product-table">
-            <thead><tr><th>Windows device name</th><th>Reported manufacturer</th><th>Hardware ID</th><th>Device status</th><th>PnP driver check</th></tr></thead>
-            <tbody>{inventory.devices.map((device) => <tr key={device.deviceId}>
-              <td>{device.name}</td>
-              <td>{device.manufacturer || "Not reported"}</td>
-              <td><code>{device.hardwareIds.join(", ") || device.deviceId}</code></td>
-              <td>{device.status}</td>
-              <td>{device.problemCode === 0
-                ? "No Windows PnP problem reported; this does not verify the thermal print driver"
-                : device.problemCode === null ? "Unknown" : `Windows problem code ${device.problemCode}`}</td>
-            </tr>)}</tbody>
-          </table></div>
-          : <p role="status">No matching USB printer device was detected. Printer queues connected over network or COM may still appear above.</p>}
-        <h3>Installed Windows printer queues</h3>
-        {inventory.queues.length
-          ? <div className="product-table-wrap"><table className="product-table">
-            <thead><tr><th>Printer</th><th>Connection type</th><th>Installed print driver</th><th>Port</th><th>Live status</th><th>POS default</th></tr></thead>
-            <tbody>{inventory.queues.map((queue) => <tr key={queue.name} className={queue.name === discovery.selectedPrinterName ? "printer-selected-row" : ""}>
-              <td><strong>{queue.name}</strong></td>
-              <td>{queue.connectionType ?? "Unknown"}</td>
-              <td>{queue.driverName || "Not reported"}</td>
-              <td>{queue.portName || "Not reported"}</td>
-              <td><span className={`printer-status-badge printer-status-${getStatusColor(getQueueStatus(queue))}`}>{getQueueStatus(queue)}</span></td>
-              <td>{queue.name === discovery.selectedPrinterName ? "Yes" : "No"}</td>
-            </tr>)}</tbody>
-          </table></div>
-          : <p role="status">Windows did not report any installed printer queues.</p>}
-        <div className="printer-driver-guidance">
+
+      {window.smartPosDesktop && xprinterUsbDetected && !installedXprinterDriver
+        && <div className="printer-driver-guidance">
           <strong>Driver installation</strong>
-          <p>Smart POS reports the USB hardware ID and the installed Windows queue driver but does not guess or silently install a driver. The detected device identity must match the exact printer model and a signed vendor package before automatic installation is safe.</p>
-          {installedXprinterDriver && <p role="status">Windows reports the Xprinter driver "{installedXprinterDriver.name}" as installed. The queue and physical printer still need to be verified.</p>}
-          {window.smartPosDesktop && xprinterUsbDetected && !installedXprinterDriver && <button
-            type="button"
-            className="button button-primary"
-            disabled={installingDriver}
-            onClick={() => void installXprinterDriver()}
-          >{installingDriver ? "Verifying and starting installer…" : "Install verified XP-A160H driver"}</button>}
-          {xprinterDetected && <button type="button" className="button button-light" onClick={() => void openVendorDriverPage()}>
-            Open official Xprinter 80mm driver page
-          </button>}
-        </div>
-      </>}
-      {!loading && discovery.printers.length === 0 && !error && <p role="status">
-        {window.smartPosDesktop
-          ? "No installed printer queues found. Install the printer driver and verify the Windows queue."
-          : "No printer queues are available. Make sure QZ Tray is running and authenticated."}
-      </p>}
-      <p className="muted-copy">Printer preferences are stored locally on this computer. QZ Tray certificate authentication and RSA-SHA512 signing remain required for receipt printing. Browser detection queries live QZ Tray queues; the desktop app also uses Windows device and queue metadata. Detection never installs a driver or changes the Windows default printer.</p>
+          <p>Windows reported an Xprinter device. Confirm its exact model before using an official manufacturer driver; Smart POS will not infer the driver from a generic USB identifier.</p>
+          <button type="button" className="button button-primary" disabled={installingDriver}
+            onClick={() => void installXprinterDriver()}>
+            {installingDriver ? "Verifying and starting installer…" : "Install verified XP-A160H driver"}
+          </button>
+        </div>}
+      {xprinterDetected && <div className="printer-driver-guidance">
+        <strong>Model-specific driver information</strong>
+        <p>Choose the exact model and Windows 11 driver from the manufacturer. The agent will not download, install, or claim a driver without administrator approval and verification.</p>
+        <button type="button" className="button button-light"
+          onClick={() => window.smartPosDesktop
+            ? void window.smartPosDesktop.openXprinterSupport()
+            : window.open("https://www.xprinter.net/companyfile/11/", "_blank", "noopener,noreferrer")}>
+          Open official Xprinter support
+        </button>
+      </div>}
+
+      {agentReady && <section aria-labelledby="printer-job-log-heading">
+        <h3 id="printer-job-log-heading">Recent local print jobs</h3>
+        {jobs.length
+          ? <div className="product-table-wrap"><table className="product-table">
+            <thead><tr><th>Receipt</th><th>Printer</th><th>Role</th><th>Submitted</th><th>Status</th><th>Details</th></tr></thead>
+            <tbody>{jobs.map((job) => <tr key={job.id}>
+              <td>{job.receiptNumber || "—"}</td><td>{job.printerName}</td><td>{job.role}</td>
+              <td>{job.submittedAt ? new Date(job.submittedAt).toLocaleString("en-KE") : "—"}</td>
+              <td><span className={`printer-status-badge printer-status-${statusColor(job.status)}`}>{job.status}</span></td>
+              <td>{job.error || (job.spoolerJobId ? `Windows job ${job.spoolerJobId}` : "No spooler job id")}</td>
+            </tr>)}</tbody>
+          </table></div>
+          : <p>No print jobs have been recorded by this local agent.</p>}
+      </section>}
+
+      <p className="muted-copy">Printer preferences and print-job history are stored on this cashier computer. USB reconnection is monitored through Windows device events; the agent does not create queues or change Windows ports. When Windows does not expose a unique physical identifier, queue renames cannot be safely matched automatically. Unplugging or reconnecting a USB cable is performed at the device; use Rescan to request an immediate Windows inventory.</p>
     </section>
   </section>;
 }

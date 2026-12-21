@@ -9,7 +9,6 @@ import { api, getErrorMessage, type Product, type User } from "../../api";
 import {
   discoverReceiptPrinterStatus,
   getReceiptPrinterSettings,
-  onQzTrayConnectionChange,
   print80mmReceipt,
   saveReceiptPrinter,
   type SaleReceipt,
@@ -692,7 +691,7 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
     setPrinterDiscoveryStatus("Detecting");
     setReceiptPrinterError("");
     try {
-      const current = await discoverReceiptPrinterStatus({ includeQzDiscovery: !window.smartPosDesktop });
+      const current = await discoverReceiptPrinterStatus();
       const names = current.printers.filter(({ isConnected }) => isConnected).map(({ name }) => name);
       setAvailableReceiptPrinters(names);
       setReceiptPrinterName(current.selectedPrinterName);
@@ -703,7 +702,7 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
         : "Disconnected");
     } catch (error) {
       setPrinterDiscoveryStatus("Error");
-      if (!window.smartPosDesktop) setAvailableReceiptPrinters([]);
+      setAvailableReceiptPrinters([]);
       setReceiptPrinterError(getErrorMessage(error));
     } finally {
       setReceiptPrinterLoading(false);
@@ -740,20 +739,9 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
     };
     void refreshPrinterState();
     const refreshInterval = window.setInterval(() => void refreshPrinterState(), 5_000);
-    const stopQzListening = window.smartPosDesktop ? undefined : onQzTrayConnectionChange((connected) => {
-      if (!connected) {
-        setPrinterDiscoveryStatus("Disconnected");
-        setAvailableReceiptPrinters([]);
-        return;
-      }
-      void refreshPrinterState();
-    });
-    const stopListening = window.smartPosDesktop?.onPrintersChanged(() => void refreshPrinterState());
     return () => {
       active = false;
       window.clearInterval(refreshInterval);
-      stopQzListening?.();
-      stopListening?.();
     };
   }, []);
   async function runReceiptPrint(saleId: number, receiptNumber: string, force = false): Promise<void> {
@@ -773,11 +761,12 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
         ...jobs.filter((job) => job.saleId !== saleId),
       ].slice(0, 5));
       const { data: receipt } = await api.get<SaleReceipt>(`/pos/sales/${saleId}/receipt`);
-      const current = await discoverReceiptPrinterStatus({ includeQzDiscovery: !window.smartPosDesktop });
+      const current = await discoverReceiptPrinterStatus();
       const printer = current.selectedPrinterName;
       if (!printer) throw new Error("No receipt printer is available. Install a thermal printer queue or open Printer Management.");
       setReceiptPrinterName(printer);
-      await print80mmReceipt(receipt, printer);
+      const idempotencyKey = force ? `sale:${saleId}:retry:${createUuid()}` : `sale:${saleId}`;
+      await print80mmReceipt(receipt, printer, idempotencyKey);
       receiptPrintsSentRef.current.add(saleId);
       setReceiptPrintJobs((jobs) => jobs.map((job) =>
         job.saleId === saleId ? { ...job, status: "submitted", error: undefined } : job));
@@ -1957,7 +1946,7 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
         <span>        {job.status === "printing"
           ? `Sale ${job.receiptNumber} is saved. Sending its receipt to the printer…`
           : job.status === "submitted"
-            ? `Receipt ${job.receiptNumber} was submitted to QZ Tray. Confirm it printed; if not, retry below.`
+            ? `Receipt ${job.receiptNumber} was submitted to the Windows spooler. Confirm it printed; if not, retry below.`
             : job.status === "skipped"
               ? `Sale ${job.receiptNumber} is saved. Automatic receipt printing is disabled.`
               : `Sale ${job.receiptNumber} is saved, but printing failed: ${job.error}`}</span>
@@ -1972,7 +1961,7 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
           <button type="button" className="pos-payment-dialog-close" aria-label="Close printer settings" onClick={() => setReceiptPrinterOpen(false)}><X size={18} /></button>
           <span className="pos-confirm-eyebrow">LOCAL RECEIPT PRINTER</span>
           <h2 id="receipt-printer-title">Receipt printer settings</h2>
-          <p>QZ Tray sends receipts to the installed printer queue. The selected printer and receipt paper width are saved on this cashier computer.</p>
+          <p>The local Windows printer agent sends ESC/POS receipts to the selected printer queue. The selected printer is saved on this cashier computer.</p>
           <label className="pos-modal-input">Installed printer
             <select
               value={receiptPrinterDraft}
@@ -1989,10 +1978,10 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
             {receiptPrinterLoading
               ? "Detecting printers…"
               : availableReceiptPrinters.length
-                ? `${printerDiscoveryStatus} · ${window.smartPosDesktop ? "System" : "QZ Tray"} printer list · ${availableReceiptPrinters.length} printer(s) detected`
+                ? `${printerDiscoveryStatus} · Windows agent · ${availableReceiptPrinters.length} printer(s) detected`
                 : window.smartPosDesktop
                   ? `${printerDiscoveryStatus} · No installed printer queue found. Verify the Windows driver.`
-                  : `${printerDiscoveryStatus} · No printer list available. Make sure QZ Tray is installed and running.`}
+                  : `${printerDiscoveryStatus} · Pair the local Windows printer agent in Settings → Printer Management.`}
           </div>
           {receiptPrinterError && <div className="mpesa-modal-notice" role="alert">{receiptPrinterError}</div>}
           <div className="pos-confirm-actions">

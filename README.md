@@ -13,7 +13,7 @@ A React + TypeScript retail operations application with an Express API and MySQL
 2. Create the configured MySQL database and user.
 3. Run `npm install`.
 4. Run `npm run db:migrate` and `npm run db:seed`.
-5. Run `npm run dev`. The web app is at `http://localhost:5173`; the API listens on port 4000.
+5. Run `npm run dev`. The web app is at `http://localhost:5173`; the API listens on port 4000. Workspace processes run independently: an exited service does not terminate the others, and each is retried up to three times with exponential backoff.
 
 ## Render deployment
 
@@ -25,37 +25,41 @@ To create the first administrator in a brand-new, empty database, temporarily se
 
 The Blueprint uses Render's free web-service plan, which can sleep when idle and is not appropriate for uninterrupted shop operations. Choose an always-on plan in Render for production use. Configure `CLIENT_ORIGIN` to your exact HTTPS custom-domain origin if you add one. Payment, WhatsApp, and backup integrations also need their server-side credentials/configuration; backup storage must be durable and separate from the live database, not the web service's ephemeral filesystem.
 
-### Automatic 80mm receipt printing (QZ Tray)
+### Automatic receipt printing (Windows printer agent)
 
-After the server confirms a sale, the POS clears the cart and prepares the next sale immediately. It then loads that saved sale's receipt and sends a compact HTML receipt to the selected local printer through QZ Tray; it does not open the browser print dialog or preview. QZ receives an explicit custom page size using the configured 58mm/80mm width and a height estimated from the receipt, so thermal queues without a Windows-reported default paper size can still print. A printer failure leaves the sale completed and shows **Retry receipt**, which only reloads and prints the existing sale—it never submits another payment.
+The browser app uses a separate Node.js Windows printer agent; it does not use QZ Tray or a browser print dialog. After the API confirms a sale, POS clears the cart and prepares the next sale, loads the saved receipt and sends ESC/POS bytes to the selected Windows queue. The original sale and payment remain saved if printing fails. **Retry receipt** prints that saved sale again with a distinct job key; the service persists a job record before sending data to Windows and deduplicates automatic requests by sale ID.
 
-Set up every cashier computer:
+The agent enumerates Windows printer queues, drivers, current USB printer Plug and Play devices, device identifiers, hardware IDs, manufacturers, print jobs, offline flags and spooler-reported status. Windows USB arrival/removal events trigger an immediate rescan; a five-second queue scan is the recovery path if notifications are unavailable. It never assumes a fixed `USB00x` port, creates duplicate queues, changes the Windows default printer, or installs a driver based on a generic hardware ID. It follows a renamed queue only when a unique PnP or serial identity matches. If Windows does not expose a unique identity, it preserves the saved queue name and requires an administrator to select a replacement rather than guessing.
 
-1. Install QZ Tray and the thermal printer driver, connect the printer, and configure its driver for an 80mm continuous/receipt roll with suitable margins.
-2. Open the POS in a secure browser context (HTTPS in production; localhost for development), sign in to POS, select **Receipt printer**, refresh the printer list, choose the 80mm thermal printer, and save it. The selection is local to that browser on that computer.
-3. Configure a QZ Tray signing certificate and private key on the API server. Production silent printing requires a certificate trusted by QZ Tray, issued through QZ Industries' certificate process. The public certificate and private key must be the matching pair. Do not use demo signing keys in production.
-4. Set server environment variables `QZ_CERTIFICATE_BASE64` and `QZ_PRIVATE_KEY_BASE64` to the Base64-encoded contents of the QZ `digital-certificate.txt` and private-key PEM files. For PowerShell, encode each file with:
+The agent listens only on `127.0.0.1:17640`. Smart POS automatically obtains an origin-bound local authorization token when the printer page or receipt workflow needs the agent; users do not enter a pairing code or register a printer. Development allows localhost and private IPv4 origins on Vite ports 5173, 5174, and 5175; production HTTPS origins must be listed in `SMARTPOS_ALLOWED_ORIGINS` when the Windows service is installed. Printer preferences and a bounded local print-job history live on the cashier computer, so discovery and printing remain local. No MySQL migration is needed because printer selections are workstation-specific.
 
-   ```powershell
-   [Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\path\to\digital-certificate.txt"))
-   [Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\path\to\private-key.pem"))
-   ```
+To prepare a portable agent folder on a Windows build machine with Node.js 20 or later:
 
-   Store both values only in the hosting provider's server environment (for example, Railway service variables). Never put the private key in frontend variables, source control, or chat. Restart/redeploy the API after changing the variables.
+```powershell
+npm install
+npm run printer-agent:package
+```
 
-The POS server exposes the certificate and an RSA-SHA512 signing operation only to an authenticated POS session. It checks that the PEM certificate is current and matches the configured RSA private key. In the browser edition, QZ Tray connects when the POS or Printer Management screen is open and reuses that connection to refresh the live queue list every five seconds; it does not connect on unrelated modules. Concurrent requests share one connection and one in-flight discovery. Certificate retrieval is fail-closed: if the endpoint or certificate is invalid, Smart POS rejects the QZ request instead of sending a blank certificate and falling back to QZ Tray's repeated unsigned-access prompt.
+Copy the contents of `printing-service\build` to a stable location on each cashier computer, for example `C:\Program Files\Smart POS Printer Agent`. Open **PowerShell as Administrator** and install the auto-starting Windows Service:
 
-QZ Tray must be installed and running on each cashier computer; the hosted API cannot directly access a remote cashier's USB printer. The certificate must still be issued and trusted through QZ Industries; Smart POS does not suppress QZ Tray's authorization or revocation checks. If QZ Tray reports an untrusted, expired, or revoked certificate, stop printing and replace/reconfigure the certificate and matching private key on the server, then establish trust through QZ Tray's supported process. A successful QZ response means the job was handed to the local print service; verify the physical printer, paper size, and test receipt before cashier use. Transaction History retains its separate manual browser-print option.
+```powershell
+Set-Location 'C:\Program Files\Smart POS Printer Agent'
+.\node.exe .\install-service.cjs install
+```
 
-### Windows desktop app and printer management
+Approve the Windows service installation. The agent stores configuration and print-job history in `%ProgramData%\Smart POS Printer Service`. For a production website, set `SMARTPOS_ALLOWED_ORIGINS` to its exact HTTPS origin before installing, for example `$env:SMARTPOS_ALLOWED_ORIGINS = 'https://pos.example.com'`. Open Smart POS on the cashier computer; the local session is authorized automatically when Printer Management or receipt printing is used.
 
-The Electron shell discovers installed Windows printer queues and, when automatic detection is enabled, reads present USB printer PnP identifiers, hardware IDs, manufacturer, device status, Windows queue driver/port details, print jobs, offline flags, and supported spooler error fields. Queue, USB, and live printer status information refreshes every 5 seconds and is shown with the last successful refresh time; this desktop monitoring does not connect to QZ Tray. The browser edition uses `qz.printers.find()` for fresh queue names while POS or Printer Management is active. When QZ Tray exposes a unique stable device or port identifier, Smart POS stores it and follows that printer if its Windows queue is renamed; it never silently switches a disconnected selection to an unrelated printer. If QZ Tray does not expose a unique identity, the saved queue remains marked disconnected until the cashier selects a current queue. **Settings → Printers** stores the selected queue and preferences locally, supports 58mm or 80mm receipt formatting, live printer status, automatic receipt printing, and explicit test printing. It does not change the Windows default printer.
+In development, `npm run dev` also starts the agent in the current Windows user session. HTTP is allowed only for localhost or private IPv4 addresses on Vite ports 5173, 5174, and 5175; production must use HTTPS and an explicitly configured origin. The service installer runs with the Windows service identity. For printers shared through a user-only network credential, install a Windows queue accessible to the service account or run the agent interactively under the cashier account.
+
+Printer Management supports receipt and invoice roles, 58mm/80mm thermal widths, automatic receipt printing, USB/network/COM Windows queues, live spooler status, test receipts, saved device identities and local job history. Receipt content includes business details/logo, transaction number, cashier, item descriptions, quantity, unit prices, totals, payment method and M-Pesa references, cash received and change. Thermal logos are converted in the browser to monochrome ESC/POS raster data. Drivers must accept RAW ESC/POS data for thermal formatting and cutter commands.
+
+The existing verified XP-A160H driver flow remains restricted to that explicitly confirmed model and still requires Windows approval. It does not install an XP-80C driver automatically: confirm the exact XP-80C model and use a signed driver from Xprinter or the device vendor, then verify the resulting Windows queue. A successful API response means Windows accepted the spooler job; it does not prove that paper physically printed or that a printer-reported paper-out condition was detected. Test on the target printer before cashier use.
+
+To remove the agent while preserving local settings and print-job history, run `.\node.exe .\install-service.cjs uninstall` as Administrator. Physical USB disconnect/reconnect, Windows restart, network queue access and paper/cutter behavior must be tested on the target Windows 11 machine and printer driver.
 
 The desktop reports the model and hardware ID Windows actually exposes. Generic USB printer IDs and an installed queue name are not sufficient proof of an exact printer model. For the XP-A160H only, **Install verified XP-A160H driver** is shown when a matching Xprinter USB device is detected and no Xprinter print driver is reported. The cashier must confirm the model label in a native confirmation prompt. Smart POS downloads the 80mm package linked by [Xprinter's official driver page](https://www.xprinter.net/companyfile/41.html), verifies its pinned SHA-256 and Windows Authenticode signature/publisher, then launches it with Windows `RunAs`; a normal UAC approval is required. Afterward Smart POS checks that Windows reports an Xprinter print driver before reporting success. Other Xprinter models, ambiguous/multiple devices, and unknown hardware IDs are not automatically installed; use the manufacturer page and standard Windows setup. Network and driver-managed COM printers remain available through their installed OS queues; a USB connection is not assumed to be a COM port.
 
 For local development, run `npm run dev:desktop`. To build the Windows installer, first configure the production API URL in the root `.env` as `VITE_API_BASE_URL=https://your-api-host/api`, then run `npm run desktop:dist`. The API deployment's `CLIENT_ORIGIN` must include `smartpos://app` as well as any browser frontend origin, separated by commas, so credentialed desktop requests are allowed. The desktop uses a secure custom application origin; do not allow wildcard CORS origins or the opaque `null` origin.
-
-Install QZ Tray and the printer's Windows driver on each cashier computer. Silent receipt printing still requires a production QZ-trusted certificate and the matching signing key on the API. The Electron shell does not bypass QZ Tray's certificate checks or its trust prompts. A successful test-print request confirms job submission only; confirm that the receipt physically prints.
 
 ### Android phone barcode scanner
 

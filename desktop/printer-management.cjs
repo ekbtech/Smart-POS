@@ -9,14 +9,7 @@ const DEFAULT_PRINTER_SETTINGS = Object.freeze({
   automaticDetection: true,
   automaticReceiptPrinting: true,
 });
-const PRINTER_IDENTITY_KEYS = new Set([
-  "pnpdeviceid",
-  "hardwareid",
-  "deviceid",
-  "serialnumber",
-  "portname",
-  "port",
-]);
+const PRINTER_IDENTITY_KEYS = new Set(["pnpdeviceid", "hardwareid", "deviceid", "serialnumber", "queue"]);
 
 const XP_A160H_DRIVER_URL = "https://v4.cecdn.yun300.cn/100001_2103235147/%E8%8A%AF%E7%83%A880%E7%B3%BB%E5%88%97%E9%A9%B1%E5%8A%A8%E7%B2%BE%E7%AE%80%E7%89%88V2.1R.exe";
 const XP_A160H_DRIVER_SHA256 = "14172A96C50F908BF337AD14D7A4F4B3C5B2760354B0DBCBBC8E77658D807C7D";
@@ -38,10 +31,10 @@ $jobs = @(
     }
 )
 $devices = @(
-  Get-CimInstance -ClassName Win32_PnPEntity -Filter "PNPDeviceID LIKE 'USB%'" -Property Name,Manufacturer,PNPDeviceID,HardwareID,Status,ConfigManagerErrorCode -ErrorAction Stop |
+  Get-CimInstance -ClassName Win32_PnPEntity -Filter "PNPDeviceID LIKE 'USB%' OR PNPDeviceID LIKE 'USBPRINT%'" -Property Name,Manufacturer,PNPDeviceID,HardwareID,CompatibleID,PNPClass,Service,Status,ConfigManagerErrorCode -ErrorAction Stop |
     Where-Object {
       $_.PNPDeviceID -match '^(USB|USBPRINT)\\' -and
-      $_.Name -match '(?i)xprinter|printer|thermal|esc.?pos' -and
+      ($_.PNPClass -match '(?i)printer' -or $_.Service -match '(?i)usbprint' -or $_.Name -match '(?i)printer|thermal|esc.?pos|xprinter') -and
       $_.Name -notmatch '(?i)^No Printer Attached$'
     } |
     ForEach-Object {
@@ -52,21 +45,40 @@ $devices = @(
         status = [string]$_.Status
         manufacturer = [string]$_.Manufacturer
         hardwareIds = @($_.HardwareID | Where-Object { $_ })
+        compatibleIds = @($_.CompatibleID | Where-Object { $_ })
+        pnpClass = [string]$_.PNPClass
+        service = [string]$_.Service
         problemCode = if ($null -ne $_.ConfigManagerErrorCode) {
           [int]$_.ConfigManagerErrorCode
         } else { $null }
       }
     }
 )
+$ports = @(
+  Get-PrinterPort -ErrorAction SilentlyContinue |
+    Select-Object Name,PrinterHostAddress
+)
 $queues = @(
   Get-CimInstance -ClassName Win32_Printer -Property Name,DriverName,PortName,PrinterStatus,ExtendedPrinterStatus,DetectedErrorState,WorkOffline,Default,PNPDeviceID -ErrorAction Stop |
     Where-Object { $_.Name } |
     ForEach-Object {
       $printerName = [string]$_.Name
+      $portName = [string]$_.PortName
+      $configuredPort = $ports | Where-Object { $_.Name -eq $portName } | Select-Object -First 1
+      $ipAddress = [string]$configuredPort.PrinterHostAddress
+      if (-not $ipAddress -and $portName -match '^IP_(?<address>(?:\d{1,3}\.){3}\d{1,3})$') {
+        $ipAddress = $Matches.address
+      }
+      $parsedAddress = $null
+      if (-not [System.Net.IPAddress]::TryParse($ipAddress, [ref]$parsedAddress) -or
+        $parsedAddress.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) {
+        $ipAddress = ''
+      }
       [pscustomobject]@{
         name = $printerName
         driverName = [string]$_.DriverName
-        portName = [string]$_.PortName
+        portName = $portName
+        ipAddress = $ipAddress
         printerStatus = if ($null -ne $_.PrinterStatus) { [int]$_.PrinterStatus } else { $null }
         extendedPrinterStatus = if ($null -ne $_.ExtendedPrinterStatus) { [int]$_.ExtendedPrinterStatus } else { $null }
         detectedErrorState = if ($null -ne $_.DetectedErrorState) { [int]$_.DetectedErrorState } else { $null }
@@ -81,7 +93,6 @@ $queues = @(
 )
 $drivers = @(
   Get-CimInstance -ClassName Win32_PrinterDriver -Property Name,DriverPath,SupportedPlatform,Version -ErrorAction Stop |
-    Where-Object { $_.Name -match '(?i)xprinter|xp[- ]?80c|xp-a160h' } |
     ForEach-Object {
       [pscustomobject]@{
         name = [string]$_.Name
@@ -168,12 +179,16 @@ function parseWindowsPrinterInventory(output) {
     status: "string",
     manufacturer: "string",
     hardwareIds: "strings",
+    compatibleIds: "strings",
+    pnpClass: "string",
+    service: "string",
     problemCode: "number-or-null",
   })) : [];
   const queues = Array.isArray(parsed.queues) ? parsed.queues.map((queue) => normalizeInventoryRecord(queue, {
     name: "string",
     driverName: "string",
     portName: "string",
+    ipAddress: "string",
     printerStatus: "number-or-null",
     extendedPrinterStatus: "number-or-null",
     detectedErrorState: "number-or-null",
@@ -230,6 +245,47 @@ function getPrinterConnectionType(portName) {
   if (/^(WSD-|IP_|TCP|Standard TCP)/i.test(port)) return "Network";
   if (/^(FILE:|NUL:|PORTPROMPT:)/i.test(port)) return "Virtual";
   return port ? "Other" : "Unknown";
+}
+
+function getPrinterIpAddress(queue) {
+  const configuredAddress = typeof queue?.ipAddress === "string" ? queue.ipAddress.trim() : "";
+  const portName = typeof queue?.portName === "string" ? queue.portName.trim() : "";
+  const addressFromPort = /^IP_((?:\d{1,3}\.){3}\d{1,3})$/i.exec(portName)?.[1] ?? "";
+  const address = configuredAddress || addressFromPort;
+  const octets = address.split(".").map(Number);
+  return octets.length === 4 && octets.every((octet) => Number.isInteger(octet) && octet >= 0 && octet <= 255)
+    ? address
+    : "";
+}
+
+function getPrinterDevice(queue, devices = []) {
+  const queueDeviceId = String(queue?.pnpDeviceId ?? "").trim().toLowerCase();
+  if (!queueDeviceId) return undefined;
+  const matches = devices.filter((device) =>
+    String(device.deviceId ?? "").trim().toLowerCase() === queueDeviceId);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function getPrinterIdentity(queue, devices = []) {
+  const device = getPrinterDevice(queue, devices);
+  if (device) {
+    const pnpSegments = String(device.deviceId).split("\\");
+    const instanceId = pnpSegments[pnpSegments.length - 1] ?? "";
+    if (instanceId && !instanceId.includes("&")) {
+      return { key: "serialnumber", value: instanceId.toLowerCase(), pnpDeviceId: device.deviceId.toLowerCase(), hardwareIds: device.hardwareIds };
+    }
+    return {
+      key: "pnpdeviceid",
+      value: device.deviceId.toLowerCase(),
+      hardwareIds: device.hardwareIds,
+    };
+  }
+  if (queue?.pnpDeviceId) {
+    return { key: "pnpdeviceid", value: String(queue.pnpDeviceId).trim().toLowerCase() };
+  }
+  return queue?.name
+    ? { key: "queue", value: String(queue.name).trim().toLowerCase() }
+    : undefined;
 }
 
 function queryWindowsPrinterInventory(platform = process.platform) {
@@ -363,6 +419,9 @@ module.exports = {
   parseWindowsPrinterInventory,
   getPrinterLiveStatus,
   getPrinterConnectionType,
+  getPrinterIpAddress,
+  getPrinterDevice,
+  getPrinterIdentity,
   queryWindowsPrinterInventory,
   XP_A160H_DRIVER_URL,
   DRIVER_DOWNLOAD_REFERER,

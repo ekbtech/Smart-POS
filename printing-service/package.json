@@ -1,0 +1,16 @@
+{
+  "name": "@smart-pos/printing-service",
+  "private": true,
+  "version": "0.1.0",
+  "main": "src/service.cjs",
+  "scripts": {
+    "dev": "node src/service.cjs",
+    "prepare:windows": "node scripts/prepare-windows.cjs",
+    "test": "node --test test/*.test.cjs",
+    "install:windows": "node install-service.cjs install",
+    "uninstall:windows": "node install-service.cjs uninstall"
+  },
+  "dependencies": {
+    "node-windows": "1.0.0-beta.8"
+  }
+}

@@ -5,15 +5,17 @@
   "workspaces": [
     "client",
     "server",
-    "desktop"
+    "desktop",
+    "printing-service"
   ],
   "scripts": {
-    "dev": "concurrently -n api,web -c blue,green \"npm:dev --workspace server\" \"npm:dev --workspace client\"",
-    "dev:desktop": "concurrently -k -n api,web,desktop -c blue,green,magenta \"npm:dev --workspace server\" \"npm:dev --workspace client\" \"npm:dev --workspace desktop\"",
+    "dev": "concurrently --restart-tries 3 --restart-after exponential -n api,web,printer -c blue,green,magenta \"npm:dev --workspace server\" \"npm:dev --workspace client\" \"npm:dev --workspace printing-service\"",
+    "dev:desktop": "concurrently --restart-tries 3 --restart-after exponential -n api,web,printer,desktop -c blue,green,yellow,magenta \"npm:dev --workspace server\" \"npm:dev --workspace client\" \"npm:dev --workspace printing-service\" \"npm:dev --workspace desktop\"",
     "build": "npm run build --workspace server && npm run build --workspace client",
     "desktop:dist": "npm run build --workspace client && npm run dist --workspace desktop",
+    "printer-agent:package": "npm run prepare:windows --workspace printing-service",
     "start": "npm run start --workspace server",
-    "test": "node --test desktop/printer-management.test.cjs && npm test --workspace server",
+    "test": "node --test desktop/printer-management.test.cjs printing-service/test/*.test.cjs && npm test --workspace server",
     "db:migrate": "npm run db:migrate --workspace server",
     "db:seed": "npm run db:seed --workspace server"
   },
