@@ -26,6 +26,22 @@ type PosCartLine = { lineId: number; product: Product; quantity: number };
 
 type PosCustomer = { id: number; name: string; phone: string | null };
 
+type ReceiptPrinterUiStatus = "Connected" | "Disconnected" | "Detecting" | "Ready" | "Error" | "Unavailable";
+
+function getReceiptPrinterUiStatus(printer: {
+  status: string;
+  isConnected: boolean;
+  canPrint: boolean;
+} | undefined): ReceiptPrinterUiStatus {
+  if (!printer) return "Unavailable";
+  if (printer.status === "Ready" || printer.status === "Idle") return "Ready";
+  if (printer.status === "Offline") return "Disconnected";
+  if (printer.status === "Error" || printer.status === "Paused"
+    || printer.status === "Paper Out" || printer.status === "Paper Jam") return "Error";
+  if (printer.canPrint && printer.isConnected) return "Connected";
+  return "Unavailable";
+}
+
 type ReceiptPrintJob = {
   saleId: number;
   receiptNumber: string;
@@ -382,7 +398,7 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
   const [availableReceiptPrinters, setAvailableReceiptPrinters] = useState<string[]>([]);
   const [receiptPrinterLoading, setReceiptPrinterLoading] = useState(false);
   const [receiptPrinterError, setReceiptPrinterError] = useState("");
-  const [printerDiscoveryStatus, setPrinterDiscoveryStatus] = useState<"Connected" | "Disconnected" | "Detecting" | "Ready" | "Error">("Detecting");
+  const [printerDiscoveryStatus, setPrinterDiscoveryStatus] = useState<ReceiptPrinterUiStatus>("Detecting");
   const receiptPrinterOpenRef = useRef(receiptPrinterOpen);
   const receiptPrinterNameRef = useRef(receiptPrinterName);
   receiptPrinterOpenRef.current = receiptPrinterOpen;
@@ -692,14 +708,12 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
     setReceiptPrinterError("");
     try {
       const current = await discoverReceiptPrinterStatus();
-      const names = current.printers.filter(({ isConnected }) => isConnected).map(({ name }) => name);
+      const names = current.printers.filter(({ canPrint }) => canPrint).map(({ name }) => name);
       setAvailableReceiptPrinters(names);
       setReceiptPrinterName(current.selectedPrinterName);
       setReceiptPrinterDraft(current.selectedPrinterName);
       const selected = current.printers.find(({ name }) => name === current.selectedPrinterName);
-      setPrinterDiscoveryStatus(selected
-        ? selected.status === "Ready" ? "Ready" : selected.isConnected ? "Connected" : "Disconnected"
-        : "Disconnected");
+      setPrinterDiscoveryStatus(getReceiptPrinterUiStatus(selected ?? current.printers.find(({ canPrint }) => canPrint)));
     } catch (error) {
       setPrinterDiscoveryStatus("Error");
       setAvailableReceiptPrinters([]);
@@ -718,16 +732,14 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
       try {
         const current = await discoverReceiptPrinterStatus();
         if (!active) return;
-        setAvailableReceiptPrinters(current.printers.filter(({ isConnected }) => isConnected).map(({ name }) => name));
+        setAvailableReceiptPrinters(current.printers.filter(({ canPrint }) => canPrint).map(({ name }) => name));
         const previousSelectedPrinterName = receiptPrinterNameRef.current;
         setReceiptPrinterName(current.selectedPrinterName);
         setReceiptPrinterDraft((draft) => !receiptPrinterOpenRef.current || draft === previousSelectedPrinterName
           ? current.selectedPrinterName
           : draft);
         const selected = current.printers.find(({ name }) => name === current.selectedPrinterName);
-        setPrinterDiscoveryStatus(selected
-          ? selected.status === "Ready" ? "Ready" : selected.isConnected ? "Connected" : "Disconnected"
-          : "Disconnected");
+        setPrinterDiscoveryStatus(getReceiptPrinterUiStatus(selected ?? current.printers.find(({ canPrint }) => canPrint)));
         setReceiptPrinterError("");
       } catch (error) {
         if (!active) return;
@@ -1970,7 +1982,7 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
             >
               <option value="">Select a printer</option>
               {receiptPrinterDraft && !availableReceiptPrinters.includes(receiptPrinterDraft)
-                && <option value={receiptPrinterDraft} disabled>{receiptPrinterDraft} (Disconnected)</option>}
+                && <option value={receiptPrinterDraft} disabled>{receiptPrinterDraft} (Unavailable)</option>}
               {availableReceiptPrinters.map((printer) => <option key={printer} value={printer}>{printer}</option>)}
             </select>
           </label>
@@ -1981,7 +1993,7 @@ export function PosPage({ user, cashier, onLogout }: { user: User; cashier: { id
                 ? `${printerDiscoveryStatus} · Windows agent · ${availableReceiptPrinters.length} printer(s) detected`
                 : window.smartPosDesktop
                   ? `${printerDiscoveryStatus} · No installed printer queue found. Verify the Windows driver.`
-                  : `${printerDiscoveryStatus} · Pair the local Windows printer agent in Settings → Printer Management.`}
+                  : `${printerDiscoveryStatus} · Start the local Windows printer agent from Printer Management.`}
           </div>
           {receiptPrinterError && <div className="mpesa-modal-notice" role="alert">{receiptPrinterError}</div>}
           <div className="pos-confirm-actions">

@@ -4,11 +4,16 @@
   "version": "0.1.0",
   "main": "src/service.cjs",
   "scripts": {
+    "predev": "node scripts/build-native.cjs",
     "dev": "node src/service.cjs",
+    "build:native": "node scripts/build-native.cjs",
     "prepare:windows": "node scripts/prepare-windows.cjs",
     "test": "node --test test/*.test.cjs",
     "install:windows": "node install-service.cjs install",
     "uninstall:windows": "node install-service.cjs uninstall"
+  },
+  "devDependencies": {
+    "node-gyp": "^12.4.0"
   },
   "dependencies": {
     "node-windows": "1.0.0-beta.8"

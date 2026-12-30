@@ -59,6 +59,14 @@ export const notificationSettingsSchema = z.object({
   lowStockEnabled: z.boolean(),
   receiptEnabled: z.boolean(),
 }).strict();
+export const idleScreenSettingsSchema = z.object({
+  companyName: z.string().trim().min(1).max(150),
+  logoDataUrl: z.string().max(80000)
+    .regex(/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/)
+    .nullable(),
+  idleTimeoutSeconds: z.number().int().min(30).max(3600),
+  background: z.enum(["evergreen", "midnight", "ocean", "warm"]),
+}).strict();
 export const notificationSendSchema = z.object({
   recipient: z.string().trim().min(7).max(100),
   message: z.string().trim().min(1).max(4000),
@@ -309,6 +317,52 @@ export async function updateBackupSettings(input: z.infer<typeof backupSettingsS
   await pool.execute(
     "INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details) VALUES (?, 'backup.settings_updated', 'backup_settings', '1', ?)",
     [user.id, JSON.stringify(input)],
+  );
+  return input;
+}
+
+export async function getIdleScreenSettings() {
+  const [rows] = await pool.execute<Array<RowDataPacket & {
+    company_name: string;
+    logo_data_url: string | null;
+    idle_timeout_seconds: number;
+    background: "evergreen" | "midnight" | "ocean" | "warm";
+  }>>(
+    "SELECT company_name, logo_data_url, idle_timeout_seconds, background FROM idle_screen_settings WHERE id=1",
+  );
+  const row = rows[0];
+  return row ? {
+    companyName: row.company_name,
+    logoDataUrl: row.logo_data_url,
+    idleTimeoutSeconds: row.idle_timeout_seconds,
+    background: row.background,
+  } : {
+    companyName: "Smart POS",
+    logoDataUrl: null,
+    idleTimeoutSeconds: 300,
+    background: "evergreen" as const,
+  };
+}
+
+export async function updateIdleScreenSettings(input: z.infer<typeof idleScreenSettingsSchema>, user: AuthUser) {
+  requireAdmin(user);
+  await pool.execute(
+    `INSERT INTO idle_screen_settings
+       (id, company_name, logo_data_url, idle_timeout_seconds, background, updated_by)
+     VALUES (1, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE company_name=VALUES(company_name), logo_data_url=VALUES(logo_data_url),
+       idle_timeout_seconds=VALUES(idle_timeout_seconds), background=VALUES(background), updated_by=VALUES(updated_by)`,
+    [input.companyName, input.logoDataUrl, input.idleTimeoutSeconds, input.background, user.id],
+  );
+  await pool.execute(
+    `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details)
+     VALUES (?, 'idle_screen.settings_updated', 'idle_screen_settings', '1', ?)`,
+    [user.id, JSON.stringify({
+      companyName: input.companyName,
+      logoConfigured: input.logoDataUrl !== null,
+      idleTimeoutSeconds: input.idleTimeoutSeconds,
+      background: input.background,
+    })],
   );
   return input;
 }

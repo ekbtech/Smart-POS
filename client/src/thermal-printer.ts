@@ -61,6 +61,8 @@ export type WindowsUsbPrinterDevice = {
 export type WindowsPrinterQueue = {
   name: string;
   driverName: string;
+  spoolerStatus: string;
+  jobCount: number | null;
   manufacturer: string;
   portName: string;
   printerStatus: number | null;
@@ -77,6 +79,7 @@ export type WindowsPrinterQueue = {
   connectionType: string;
   liveStatus: string;
   isConnected: boolean;
+  canPrint: boolean;
   identity?: ReceiptPrinterIdentity;
   deviceIdentifier?: string;
 };
@@ -109,6 +112,7 @@ export type ReceiptPrinterInfo = {
   model: string;
   status: string;
   isConnected: boolean;
+  canPrint: boolean;
   isDefault: boolean | null;
   connectionType: string;
   ipAddress: string;

@@ -74,6 +74,7 @@ function getWindowsPrinterInventory() {
             connectionType: getPrinterConnectionType(queue.portName, queue),
             liveStatus: liveStatus.label,
             isConnected: liveStatus.isConnected,
+            canPrint: liveStatus.canPrint,
           };
         }),
       }))

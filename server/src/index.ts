@@ -87,6 +87,7 @@ import {
   notificationSettingsSchema, offlineSyncSchema, priceHistorySchema, sendWhatsAppNotification,
   updateBackupSettings, updateBranch, updateBranchSchema, updateNotificationSettings,
   verifyBackup, backupSettingsSchema,
+  getIdleScreenSettings, idleScreenSettingsSchema, updateIdleScreenSettings,
   runScheduledDatabaseBackup,
 } from "./enterprise.js";
 
@@ -302,6 +303,15 @@ app.put("/api/backups/settings", authenticate, requireRoles("admin"), (req, res,
   try {
     const input = backupSettingsSchema.parse(req.body);
     handleOperation(() => updateBackupSettings(input, req.user!), res, next);
+  } catch (error) { next(error); }
+});
+app.get("/api/idle-screen/settings", authenticate, (_req, res, next) => {
+  handleOperation(() => getIdleScreenSettings(), res, next);
+});
+app.put("/api/idle-screen/settings", authenticate, requireRoles("admin"), (req, res, next) => {
+  try {
+    const input = idleScreenSettingsSchema.parse(req.body);
+    handleOperation(() => updateIdleScreenSettings(input, req.user!), res, next);
   } catch (error) { next(error); }
 });
 app.get("/api/backups", authenticate, requireRoles("admin"), (req, res, next) => {

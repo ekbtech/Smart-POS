@@ -1,6 +1,8 @@
 node_modules/
 dist/
 coverage/
+/printing-service/build/
+/printing-service/native/build/
 *.tsbuildinfo
 .env
 .env.*

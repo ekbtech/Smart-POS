@@ -293,6 +293,7 @@ function createPrinterService(options = {}) {
             connectionType: getPrinterConnectionType(rawQueue.portName, rawQueue),
             liveStatus: status.label,
             isConnected: status.isConnected,
+            canPrint: status.canPrint,
             lastDetectedAt: new Date().toISOString(),
           };
           queuesByName.set(String(queue.name).toLowerCase(), queue);
@@ -341,6 +342,7 @@ function createPrinterService(options = {}) {
       model: queue.model,
       status: queue.liveStatus,
       isConnected: queue.isConnected,
+      canPrint: queue.canPrint,
       isDefault: queue.isDefault,
       connectionType: queue.connectionType,
       ipAddress: getPrinterIpAddress(queue),
@@ -360,8 +362,9 @@ function createPrinterService(options = {}) {
         type: THERMAL_PRINTER.test(roleSettings.printerName) ? "Thermal receipt printer" : "Windows printer",
         manufacturer: "",
         model: "Previously configured printer",
-        status: "Disconnected",
+        status: "Unavailable",
         isConnected: false,
+        canPrint: false,
         isDefault: false,
         connectionType: "Unknown",
         driverName: "",
@@ -524,10 +527,10 @@ function createPrinterService(options = {}) {
     }
     const queue = discovery.inventory.queues.find((candidate) => candidate.name === roleSettings.printerName);
     if (!queue) {
-      throw Object.assign(new Error(`The selected ${role} printer "${roleSettings.printerName}" is disconnected or no longer installed.`), { status: 503 });
+      throw Object.assign(new Error(`The selected ${role} printer "${roleSettings.printerName}" is unavailable because Windows no longer lists its printer queue.`), { status: 503 });
     }
-    if (!queue.isConnected) {
-      throw Object.assign(new Error(`The selected ${role} printer "${queue.name}" is ${queue.liveStatus.toLowerCase()}. Reconnect it and retry the saved receipt.`), { status: 503 });
+    if (!queue.canPrint) {
+      throw Object.assign(new Error(`The selected ${role} printer "${queue.name}" is ${queue.liveStatus.toLowerCase()} and is not ready to accept a print job.`), { status: 503 });
     }
     const idempotencyKey = testPrint
       ? `test:${randomUUID()}`

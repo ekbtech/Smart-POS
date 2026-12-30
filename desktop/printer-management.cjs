@@ -116,6 +116,8 @@ try {
       [pscustomobject]@{
         name = $printerName
         driverName = $driverName
+        spoolerStatus = [string]$_.PrinterStatus
+        jobCount = if ($null -ne $_.JobCount) { [int]$_.JobCount } else { $null }
         manufacturer = [string]$driver.Manufacturer
         portName = $portName
         ipAddress = $ipAddress
@@ -229,6 +231,8 @@ function parseWindowsPrinterInventory(output) {
   const queues = Array.isArray(parsed.queues) ? parsed.queues.map((queue) => normalizeInventoryRecord(queue, {
     name: "string",
     driverName: "string",
+    spoolerStatus: "string",
+    jobCount: "number-or-null",
     manufacturer: "string",
     portName: "string",
     ipAddress: "string",
@@ -259,32 +263,45 @@ function getPrinterLiveStatus(queue) {
   const jobs = Array.isArray(queue?.jobs) ? queue.jobs : [];
   const jobHas = (flag) => jobs.some((job) => Number.isInteger(job.statusMask) && (job.statusMask & flag) !== 0);
   const jobHasText = (pattern) => jobs.some((job) => pattern.test(job.status));
+  const spoolerStatus = typeof queue?.spoolerStatus === "string" ? queue.spoolerStatus.trim().toLowerCase() : "";
   const printerStatus = queue?.printerStatus;
   const extendedStatus = queue?.extendedPrinterStatus;
   const errorState = queue?.detectedErrorState;
+  const spoolerReportsOnline = ["normal", "ready", "idle"].includes(spoolerStatus);
+  const spoolerReportsOffline = /\boffline\b/.test(spoolerStatus);
 
-  if (queue?.workOffline || printerStatus === 7 || extendedStatus === 7 || errorState === 9 || jobHas(32)) {
-    return { label: "Offline", isConnected: false };
+  if (queue?.workOffline === true || spoolerReportsOffline
+    || (!spoolerReportsOnline && (printerStatus === 7 || extendedStatus === 7 || errorState === 9 || jobHas(32)))) {
+    return { label: "Offline", isConnected: false, canPrint: false };
+  }
+  if (spoolerStatus.includes("paused") || extendedStatus === 8) {
+    return { label: "Paused", isConnected: true, canPrint: false };
   }
   if (extendedStatus === 11 || jobHas(0x8000) || jobHasText(/paper.?jam/i)) {
-    return { label: "Paper Jam", isConnected: true };
+    return { label: "Paper Jam", isConnected: true, canPrint: false };
   }
   if (extendedStatus === 12 || errorState === 4 || jobHas(64) || jobHasText(/paper.?out/i)) {
-    return { label: "Paper Out", isConnected: true };
+    return { label: "Paper Out", isConnected: true, canPrint: false };
   }
-  if (errorState >= 5 || printerStatus === 6 || extendedStatus === 6 || jobHas(2) || jobHasText(/error|intervention/i)) {
-    return { label: "Error", isConnected: true };
+  if (spoolerStatus.includes("error") || (errorState >= 5 && errorState !== 9)
+    || printerStatus === 6 || extendedStatus === 6 || jobHas(2) || jobHasText(/error|intervention/i)) {
+    return { label: "Error", isConnected: true, canPrint: false };
   }
-  if (printerStatus === 4 || extendedStatus === 4 || jobHas(16) || jobHasText(/printing/i)) {
-    return { label: "Printing", isConnected: true };
+  if (spoolerStatus.includes("printing") || printerStatus === 4 || extendedStatus === 4
+    || jobHas(16) || jobHasText(/printing/i)) {
+    return { label: "Printing", isConnected: true, canPrint: true };
   }
-  if (jobs.length > 0 || printerStatus === 5 || extendedStatus === 5 || jobHas(8) || jobHasText(/spooling|paused/i)) {
-    return { label: "Busy", isConnected: true };
+  if (jobs.length > 0 || queue?.jobCount > 0 || printerStatus === 5 || extendedStatus === 5
+    || jobHas(8) || jobHasText(/spooling/i)) {
+    return { label: "Busy", isConnected: true, canPrint: true };
   }
-  if (printerStatus === 3 || extendedStatus === 3) {
-    return { label: "Connected - Idle", isConnected: true };
+  if (spoolerStatus === "ready") {
+    return { label: "Ready", isConnected: true, canPrint: true };
   }
-  return { label: "Unknown", isConnected: false };
+  if (spoolerReportsOnline || printerStatus === 3 || extendedStatus === 3) {
+    return { label: "Idle", isConnected: true, canPrint: true };
+  }
+  return { label: "Installed", isConnected: false, canPrint: false };
 }
 
 function getPrinterConnectionType(portName, queue = {}) {

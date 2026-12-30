@@ -56,6 +56,8 @@ test("printer inventory parsing preserves hardware and queue driver metadata", (
     queues: [{
       name: "Xprinter XP-80",
       driverName: "Xprinter XP-80",
+      spoolerStatus: "Normal",
+      jobCount: 0,
       portName: "USB004",
       ipAddress: "",
       printerStatus: 3,
@@ -74,6 +76,8 @@ test("printer inventory parsing preserves hardware and queue driver metadata", (
     "USB\\VID_0483&PID_5743",
   ]);
   assert.equal(inventory.queues[0].driverName, "Xprinter XP-80");
+  assert.equal(inventory.queues[0].spoolerStatus, "Normal");
+  assert.equal(inventory.queues[0].jobCount, 0);
   assert.equal(inventory.queues[0].portName, "USB004");
   assert.equal(inventory.queues[0].ipAddress, "");
   assert.equal(inventory.drivers[0].name, "Xprinter XP-A160H");
@@ -125,42 +129,72 @@ test("printer inventory parsing rejects malformed records", () => {
   })), /invalid printer inventory field: name/);
 });
 
-test("live printer status uses verified Windows spooler fields", () => {
+test("live printer status uses spooler health without requiring a USB identifier", () => {
+  assert.deepEqual(getPrinterLiveStatus({
+    spoolerStatus: "Normal",
+    jobCount: 0,
+    workOffline: false,
+    printerStatus: null,
+    extendedPrinterStatus: null,
+    detectedErrorState: null,
+    jobs: [],
+  }), { label: "Idle", isConnected: true, canPrint: true });
+  assert.deepEqual(getPrinterLiveStatus({
+    spoolerStatus: "Normal",
+    jobCount: 0,
+    workOffline: false,
+    printerStatus: 7,
+    extendedPrinterStatus: 7,
+    detectedErrorState: 9,
+    jobs: [],
+  }), { label: "Idle", isConnected: true, canPrint: true });
   assert.deepEqual(getPrinterLiveStatus({
     workOffline: false,
     printerStatus: 3,
     extendedPrinterStatus: 3,
     detectedErrorState: 2,
     jobs: [],
-  }), { label: "Connected - Idle", isConnected: true });
+  }), { label: "Idle", isConnected: true, canPrint: true });
   assert.deepEqual(getPrinterLiveStatus({
     workOffline: true,
     printerStatus: 7,
     extendedPrinterStatus: 7,
     detectedErrorState: 7,
     jobs: [],
-  }), { label: "Offline", isConnected: false });
+  }), { label: "Offline", isConnected: false, canPrint: false });
   assert.deepEqual(getPrinterLiveStatus({
     workOffline: false,
     printerStatus: 3,
     extendedPrinterStatus: 12,
     detectedErrorState: 4,
     jobs: [],
-  }), { label: "Paper Out", isConnected: true });
+  }), { label: "Paper Out", isConnected: true, canPrint: false });
   assert.deepEqual(getPrinterLiveStatus({
     workOffline: false,
     printerStatus: 3,
     extendedPrinterStatus: 3,
     detectedErrorState: 2,
     jobs: [{ status: "Printing", statusMask: 16 }],
-  }), { label: "Printing", isConnected: true });
+  }), { label: "Printing", isConnected: true, canPrint: true });
+  assert.deepEqual(getPrinterLiveStatus({
+    spoolerStatus: "Paused",
+    jobs: [],
+  }), { label: "Paused", isConnected: true, canPrint: false });
+  assert.deepEqual(getPrinterLiveStatus({
+    spoolerStatus: "Error",
+    jobs: [],
+  }), { label: "Error", isConnected: true, canPrint: false });
+  assert.deepEqual(getPrinterLiveStatus({
+    spoolerStatus: "",
+    jobs: [],
+  }), { label: "Installed", isConnected: false, canPrint: false });
   assert.deepEqual(getPrinterLiveStatus({
     workOffline: null,
     printerStatus: null,
     extendedPrinterStatus: null,
     detectedErrorState: null,
     jobs: [],
-  }), { label: "Unknown", isConnected: false });
+  }), { label: "Installed", isConnected: false, canPrint: false });
 });
 
 test("printer connection type identifies USB, COM and network ports", () => {

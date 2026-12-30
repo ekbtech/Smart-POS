@@ -3,6 +3,7 @@
 const { cp, mkdir, rm } = require("node:fs/promises");
 const { existsSync, readFileSync } = require("node:fs");
 const path = require("node:path");
+const { buildNative } = require("./build-native.cjs");
 
 const serviceDirectory = path.resolve(__dirname, "..");
 const repositoryRoot = path.resolve(serviceDirectory, "..");
@@ -23,12 +24,19 @@ function findPackageDirectory(name) {
 }
 
 async function main() {
+  buildNative({ force: true });
   await rm(outputDirectory, { recursive: true, force: true });
   await mkdir(outputDirectory, { recursive: true });
   await cp(path.join(serviceDirectory, "src"), path.join(outputDirectory, "src"), { recursive: true });
   await cp(path.join(serviceDirectory, "install-service.cjs"), path.join(outputDirectory, "install-service.cjs"));
   await cp(path.join(repositoryRoot, "desktop", "printer-management.cjs"), path.join(outputDirectory, "desktop", "printer-management.cjs"));
   await cp(process.execPath, path.join(outputDirectory, "node.exe"));
+  const packagedNativeDirectory = path.join(outputDirectory, "native", "build", "Release");
+  await mkdir(packagedNativeDirectory, { recursive: true });
+  await cp(
+    path.join(serviceDirectory, "native", "build", "Release", "windows_spooler.node"),
+    path.join(packagedNativeDirectory, "windows_spooler.node"),
+  );
 
   const queue = ["node-windows"];
   const copied = new Set();

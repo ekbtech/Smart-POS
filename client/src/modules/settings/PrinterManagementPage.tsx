@@ -39,11 +39,11 @@ const emptyDiscovery: ReceiptPrinterDiscovery = {
 };
 
 function statusColor(status: string): string {
-  if (status === "Ready" || status === "Connected" || status === "Connected - Idle") return "connected";
+  if (status === "Ready" || status === "Idle" || status === "Connected") return "connected";
   if (status === "Printing") return "printing";
-  if (status === "Busy") return "busy";
+  if (status === "Busy" || status === "Paused") return "busy";
   if (status === "Error") return "error";
-  if (status === "Offline" || status === "Disconnected") return "offline";
+  if (status === "Offline") return "offline";
   if (status === "Paper Out" || status === "Paper Jam") return "paper";
   return "unknown";
 }
@@ -51,6 +51,18 @@ function statusColor(status: string): string {
 function printerIdentityLabel(printer: ReceiptPrinterInfo): string {
   const identifier = printer.deviceIdentifier || printer.pnpDeviceId;
   return identifier || "Windows does not report a unique device identifier";
+}
+
+function markPrintersUnavailable(discovery: ReceiptPrinterDiscovery): ReceiptPrinterDiscovery {
+  return {
+    ...discovery,
+    printers: discovery.printers.map((printer) => ({
+      ...printer,
+      status: "Unavailable",
+      isConnected: false,
+      canPrint: false,
+    })),
+  };
 }
 
 export function PrinterManagementPage() {
@@ -80,14 +92,7 @@ export function PrinterManagementPage() {
       if (currentServiceStatus === "disconnected") {
         setAgentReady(false);
         setError("The local Windows printer agent is not running. Start or install the agent, then refresh.");
-        setDiscovery((current) => ({
-          ...current,
-          printers: current.selectedPrinterName
-            ? current.printers
-              .filter((printer) => printer.name === current.selectedPrinterName)
-              .map((printer) => ({ ...printer, status: "Disconnected", isConnected: false }))
-            : [],
-        }));
+        setDiscovery(markPrintersUnavailable);
         return;
       }
 
@@ -106,14 +111,7 @@ export function PrinterManagementPage() {
       setAgentReady(false);
       if (await getPrinterAgentStatus() === "disconnected") setServiceStatus("disconnected");
       setError(message);
-      setDiscovery((current) => ({
-        ...current,
-        printers: current.selectedPrinterName
-          ? current.printers
-            .filter((printer) => printer.name === current.selectedPrinterName)
-            .map((printer) => ({ ...printer, status: "Disconnected", isConnected: false }))
-          : [],
-      }));
+      setDiscovery(markPrintersUnavailable);
       setJobs([]);
     } finally {
       refreshInFlight.current = false;
@@ -246,7 +244,7 @@ export function PrinterManagementPage() {
 
       <div className="transaction-detail-summary">
         <div><span>Configured {role} printer</span><strong>{selectedPrinter?.name ?? (selectedPrinterName || "Not configured")}</strong></div>
-        <div><span>Connection status</span><strong>{selectedPrinter?.status ?? (selectedPrinterName ? "Disconnected" : "No printer selected")}</strong></div>
+        <div><span>Connection status</span><strong>{selectedPrinter?.status ?? (selectedPrinterName ? "Unavailable" : "No printer selected")}</strong></div>
         <div><span>Manufacturer / model</span><strong>{selectedPrinter
           ? [selectedPrinter.manufacturer, selectedPrinter.model].filter(Boolean).join(" / ") || "Not reported by Windows"
           : "Unknown"}</strong></div>
@@ -293,7 +291,7 @@ export function PrinterManagementPage() {
               <td><div className="row-actions">
                 {!printer.roles.includes(role) && <button type="button" className="button button-light"
                   onClick={() => void changeDefault(printer.name)}>Set as default</button>}
-                <button type="button" className="button button-light" disabled={!printer.isConnected
+                <button type="button" className="button button-light" disabled={!agentReady || !printer.canPrint
                   || !printer.roles.includes(role) || testingPrinter === printer.name}
                   onClick={() => void sendTestPrint(printer.name)}>
                   <Printer size={14} /> {testingPrinter === printer.name ? "Testing…" : "Test print"}

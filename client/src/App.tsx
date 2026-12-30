@@ -7,7 +7,8 @@ import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import type { ReactNode } from "react";
 import { z } from "zod";
-import { api, getErrorMessage, type User } from "./api";
+import { api, getErrorMessage, type IdleScreenSettings, type User } from "./api";
+import { IdleScreen } from "./IdleScreen";
 import { NavigationLoadingOverlay, PageLoadErrorBoundary, StationeryLoadingScreen } from "./StationeryLoadingScreen";
 import { AccessDeniedPage, canCreateManualPurchaseOrder } from "./shared";
 
@@ -36,6 +37,7 @@ const OfflineSyncPage = lazy(() => import("./modules/settings").then(({ OfflineS
 const PriceHistoryPage = lazy(() => import("./modules/settings").then(({ PriceHistoryPage }) => ({ default: PriceHistoryPage })));
 const RecycleBinPage = lazy(() => import("./modules/settings").then(({ RecycleBinPage }) => ({ default: RecycleBinPage })));
 const PrinterManagementPage = lazy(() => import("./modules/settings/PrinterManagementPage").then(({ PrinterManagementPage }) => ({ default: PrinterManagementPage })));
+const IdleScreenSettingsPage = lazy(() => import("./modules/settings/IdleScreenSettingsPage").then(({ IdleScreenSettingsPage }) => ({ default: IdleScreenSettingsPage })));
 const CashierMonitoringPage = lazy(() => import("./CashierMonitoringPage"));
 
 function PermissionRoute({ module, user, children }: { module: string; user: User; children: ReactNode }) {
@@ -61,9 +63,11 @@ const settingsSections = [
   { module: "sync_monitor", path: "/settings/offline-sync", label: "Offline Sync" },
   { module: "printer_settings", path: "/settings/printers", label: "Printers" },
   { module: "recycle_bin", path: "/settings/recycle-bin", label: "Recycle Bin" },
+  { module: "idle_screen", path: "/settings/idle-screen", label: "Idle Screen" },
 ] as const;
 
 function canAccessSettingsSection(user: User, module: string): boolean {
+  if (module === "idle_screen") return user.roles.includes("admin");
   if (module === "printer_settings") return user.roles.includes("admin");
   if (module === "recycle_bin") return user.roles.includes("admin");
   if (module === "branches") return user.roles.includes("admin") && user.modules?.includes("branches") === true;
@@ -86,6 +90,7 @@ function getLandingPath(user: User): string {
     branches: "/settings/branches",
     price_history: "/settings/price-history", backups: "/settings/backups",
     sync_monitor: "/settings/offline-sync", recycle_bin: "/settings/recycle-bin",
+    idle_screen: "/settings/idle-screen",
   };
   if (user.roles.includes("cashier")) {
     return user.modules?.includes("pos") ? "/pos" : "/access-denied";
@@ -439,6 +444,7 @@ function AuthenticatedApp() {
               <Route path="offline-sync" element={<PermissionRoute module="sync_monitor" user={me.data}><OfflineSyncPage /></PermissionRoute>} />
               <Route path="printers" element={<AdminRoleRoute user={me.data}><PrinterManagementPage /></AdminRoleRoute>} />
               <Route path="recycle-bin" element={<AdminRoleRoute user={me.data}><RecycleBinPage /></AdminRoleRoute>} />
+              <Route path="idle-screen" element={<AdminRoleRoute user={me.data}><IdleScreenSettingsPage /></AdminRoleRoute>} />
               <Route path="branches" element={<PermissionRoute module="branches" user={me.data}><AdminRoleRoute user={me.data}><BranchesPage /></AdminRoleRoute></PermissionRoute>} />
             </Route>
             <Route path="/staff" element={<Navigate to="/settings/user-management" replace />} />
@@ -695,6 +701,17 @@ function LoginPage({ onLogin }: { onLogin: (user: User) => void }) {
 function AppShell({ user }: { user: User }) {
   const location = useLocation();
   const query = useQueryClient();
+  const idleSettingsQuery = useQuery({
+    queryKey: ["idle-screen-settings"],
+    queryFn: async () => (await api.get<IdleScreenSettings>("/idle-screen/settings")).data,
+  });
+  const [idleScreenVisible, setIdleScreenVisible] = useState(false);
+  const idleSettings = idleSettingsQuery.data ?? {
+    companyName: "Smart POS",
+    logoDataUrl: null,
+    idleTimeoutSeconds: 300,
+    background: "evergreen" as const,
+  };
   const [isCompactViewport, setIsCompactViewport] = useState(() => window.matchMedia("(max-width: 790px)").matches);
   const [desktopSidebarMode, setDesktopSidebarMode] = useState<"closed" | "expanded" | "collapsed">("closed");
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
@@ -715,6 +732,24 @@ function AppShell({ user }: { user: User }) {
   useEffect(() => {
     if (window.matchMedia("(max-width: 790px)").matches) setMobileSidebarOpen(false);
   }, [location.pathname]);
+  useEffect(() => {
+    let timeout = window.setTimeout(() => setIdleScreenVisible(true), idleSettings.idleTimeoutSeconds * 1000);
+    const resetIdleTimer = (event: Event) => {
+      if (idleScreenVisible) {
+        event.preventDefault();
+        event.stopPropagation();
+        setIdleScreenVisible(false);
+      }
+      window.clearTimeout(timeout);
+      timeout = window.setTimeout(() => setIdleScreenVisible(true), idleSettings.idleTimeoutSeconds * 1000);
+    };
+    const events: Array<keyof WindowEventMap> = ["pointerdown", "pointermove", "keydown", "wheel"];
+    events.forEach((eventName) => window.addEventListener(eventName, resetIdleTimer, { capture: true, passive: false }));
+    return () => {
+      window.clearTimeout(timeout);
+      events.forEach((eventName) => window.removeEventListener(eventName, resetIdleTimer, true));
+    };
+  }, [idleScreenVisible, idleSettings.idleTimeoutSeconds]);
   const isProducts = location.pathname.startsWith("/products");
   const isStickyModuleNav = isProducts
     || location.pathname.startsWith("/inventory/")
@@ -747,7 +782,7 @@ function AppShell({ user }: { user: User }) {
     "/settings/user-management/create-user": "Settings", "/settings/user-management/staff-accounts": "Settings",
     "/settings/branches": "Settings",
     "/settings/price-history": "Settings", "/settings/backups": "Settings", "/settings/offline-sync": "Settings",
-    "/settings/recycle-bin": "Settings",
+    "/settings/recycle-bin": "Settings", "/settings/idle-screen": "Settings",
     "/staff": "Settings", "/notifications": "Settings", "/price-history": "Settings", "/backups": "Settings",
     "/sync-monitor": "Settings", "/reports": "Reports", "/reports/daily": "Reports",
     "/reports/comparisons": "Reports", "/comparisons": "Reports", "/cashier-monitor": "Live cashiers",
@@ -819,9 +854,11 @@ function AppShell({ user }: { user: User }) {
             <button className="icon-button" onClick={() => logout.mutate()} aria-label="Sign out" title="Sign out"><LogOut size={16} /></button>
           </div>
         </header>
+        {idleSettingsQuery.isError && <div role="alert" className="error-banner">Idle screen settings could not be loaded: {getErrorMessage(idleSettingsQuery.error)}</div>}
         <Outlet />
       </main>
     </div>
+    {idleScreenVisible && <IdleScreen settings={idleSettings} onWake={() => setIdleScreenVisible(false)} />}
     </>
   );
 }

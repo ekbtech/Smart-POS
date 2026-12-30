@@ -98,18 +98,52 @@ function receipt(id = 42) {
   };
 }
 
-test("discovery reports queue, identity, connection and driver metadata", async (t) => {
-  const context = await setupService(t);
+test("spooler-idle queues remain printable without a USB identifier", async (t) => {
+  const context = await setupService(t, {
+    query: async () => ({
+      devices: [],
+      queues: [queue("Thermal Receipt", {
+        spoolerStatus: "Normal",
+        jobCount: 0,
+        printerStatus: null,
+        extendedPrinterStatus: null,
+        detectedErrorState: null,
+        workOffline: false,
+        pnpDeviceId: "",
+      })],
+      drivers: [{ name: "ESC/POS Printer Driver", manufacturer: "Xprinter" }],
+    }),
+  });
   const response = await fetch(`${context.baseUrl}/api/printers`, { headers: context.headers });
   assert.equal(response.status, 200);
   const result = await response.json();
   assert.equal(result.printers[0].name, "Thermal Receipt");
   assert.equal(result.printers[0].manufacturer, "Xprinter");
   assert.equal(result.printers[0].connectionType, "USB");
-  assert.equal(result.printers[0].status, "Connected - Idle");
-  assert.equal(result.printers[0].identity.key, "serialnumber");
+  assert.equal(result.printers[0].status, "Idle");
+  assert.equal(result.printers[0].isConnected, true);
+  assert.equal(result.printers[0].canPrint, true);
+  assert.equal(result.printers[0].identity.key, "queue");
   assert.equal(result.selectedPrinterName, "");
   assert.equal(result.role, "receipt");
+
+  const savedSettings = await fetch(`${context.baseUrl}/api/settings`, {
+    method: "PUT",
+    headers: { ...context.headers, "Content-Type": "application/json" },
+    body: JSON.stringify({ printerRoles: { receipt: { printerName: "Thermal Receipt" } } }),
+  });
+  assert.equal(savedSettings.status, 200);
+  const printResponse = await fetch(`${context.baseUrl}/api/print`, {
+    method: "POST",
+    headers: {
+      ...context.headers,
+      "Content-Type": "application/json",
+      "Idempotency-Key": "sale:idle-no-device-id",
+    },
+    body: JSON.stringify({ receipt: receipt(45) }),
+  });
+  assert.equal(printResponse.status, 200);
+  assert.equal(context.printCalls(), 1);
 });
 
 test("a renamed queue follows a unique PnP device identity, not its USB port name", async (t) => {
@@ -145,7 +179,7 @@ test("a renamed queue follows a unique PnP device identity, not its USB port nam
   await service.close();
 });
 
-test("the saved printer remains disconnected instead of switching to a different device", async (t) => {
+test("a missing saved queue is unavailable instead of switching to a different device", async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "smart-pos-printer-disconnect-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const configPath = path.join(directory, "service-config.json");
@@ -172,7 +206,8 @@ test("the saved printer remains disconnected instead of switching to a different
   });
   const result = await service.getDiscovery(true);
   assert.equal(result.selectedPrinterName, "Saved Printer");
-  assert.equal(result.printers.find((printer) => printer.name === "Saved Printer").status, "Disconnected");
+  assert.equal(result.printers.find((printer) => printer.name === "Saved Printer").status, "Unavailable");
+  assert.equal(result.printers.find((printer) => printer.name === "Saved Printer").canPrint, false);
   await service.close();
 });
 
@@ -259,6 +294,40 @@ test("failed prints are logged and surfaced for a deliberate new retry", async (
   const [job] = await jobs.json();
   assert.equal(job.status, "failed");
   assert.match(job.error, /1801/);
+});
+
+test("paused spooler queues are not submitted print jobs", async (t) => {
+  const context = await setupService(t, {
+    query: async () => ({
+      devices: [],
+      queues: [queue("Thermal Receipt", {
+        spoolerStatus: "Paused",
+        printerStatus: null,
+        extendedPrinterStatus: null,
+        detectedErrorState: null,
+        pnpDeviceId: "",
+      })],
+      drivers: [],
+    }),
+  });
+  const savedSettings = await fetch(`${context.baseUrl}/api/settings`, {
+    method: "PUT",
+    headers: { ...context.headers, "Content-Type": "application/json" },
+    body: JSON.stringify({ printerRoles: { receipt: { printerName: "Thermal Receipt" } } }),
+  });
+  assert.equal(savedSettings.status, 200);
+  const response = await fetch(`${context.baseUrl}/api/print`, {
+    method: "POST",
+    headers: {
+      ...context.headers,
+      "Content-Type": "application/json",
+      "Idempotency-Key": "sale:paused",
+    },
+    body: JSON.stringify({ receipt: receipt(44) }),
+  });
+  assert.equal(response.status, 503);
+  assert.match((await response.json()).error, /paused and is not ready/);
+  assert.equal(context.printCalls(), 0);
 });
 
 test("unapproved origins cannot obtain an automatic local session", async (t) => {

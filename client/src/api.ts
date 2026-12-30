@@ -18,6 +18,13 @@ export type User = {
   mustChangePassword?: boolean;
 };
 
+export type IdleScreenSettings = {
+  companyName: string;
+  logoDataUrl: string | null;
+  idleTimeoutSeconds: number;
+  background: "evergreen" | "midnight" | "ocean" | "warm";
+};
+
 export type Product = {
   id: number;
   sku: string;
