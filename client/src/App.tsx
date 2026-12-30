@@ -854,7 +854,6 @@ function AppShell({ user }: { user: User }) {
             <button className="icon-button" onClick={() => logout.mutate()} aria-label="Sign out" title="Sign out"><LogOut size={16} /></button>
           </div>
         </header>
-        {idleSettingsQuery.isError && <div role="alert" className="error-banner">Idle screen settings could not be loaded: {getErrorMessage(idleSettingsQuery.error)}</div>}
         <Outlet />
       </main>
     </div>
